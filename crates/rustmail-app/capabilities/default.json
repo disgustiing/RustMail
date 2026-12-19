@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Разрешения главного окна: только базовый IPC ядра Tauri и свои команды.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
