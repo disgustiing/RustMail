@@ -389,6 +389,7 @@
       </button>
     </header>
 
+    <div class="content">
     {#if feedback}
       <p class="feedback" class:ok={feedback.kind === "ok"} class:err={feedback.kind === "error"} role={feedback.kind === "error" ? "alert" : "status"}>
         {feedback.text}
@@ -909,6 +910,7 @@
         {/if}
       </section>
     </div>
+    </div>
   </div>
 </div>
 
@@ -940,8 +942,16 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    flex: none;
     padding: 14px 18px;
     border-bottom: 1px solid var(--border);
+  }
+
+  .content {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .head h2 {
@@ -1194,7 +1204,6 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 0;
     min-height: 0;
-    overflow: auto;
   }
 
   .list {
