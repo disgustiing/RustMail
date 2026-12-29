@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { compileModule, parse } from "svelte/compiler";
+import { tick, untrack } from "svelte/internal/client";
 
 import { initialUnsubscribeAction } from "../src/lib/privacySettings.ts";
 import {
@@ -124,25 +126,169 @@ test("смена настройки подтверждения действуе�
   assert.ok(beginOneClick(confirmOn), "POST отправляется только по явной кнопке в диалоге");
 });
 
-test("сброс отписки при открытии письма не создаёт реактивную петлю эффекта", () => {
+test("сброс отписки при открытии письма не создаёт реактивную петлю эффекта", async () => {
   const source = readFileSync(
     new URL("../src/lib/components/MessageViewer.svelte", import.meta.url),
     "utf8",
-  );
-  assert.ok(/import\s*\{[^}]*\buntrack\b[^}]*\}\s*from\s*"svelte"/.test(source));
-  const start = source.indexOf("$effect(() => {\n    const id = messageId;");
-  assert.ok(start >= 0, "эффект загрузки письма должен существовать");
-  const end = source.indexOf("getMessageBody(", start);
-  assert.ok(end > start);
-  const body = source.slice(start, end);
+  ).replace(/\r?\n/g, "\r\n");
+  const ast = parse(source);
   assert.ok(
-    body.includes("resetUnsubscribeState(untrack(() => unsub))"),
-    "сброс unsub должен читать состояние вне отслеживания",
+    ast.instance?.content.body.some(
+      (statement) =>
+        statement.type === "ImportDeclaration" &&
+        statement.source.value === "svelte" &&
+        statement.specifiers.some(
+          (specifier) =>
+            specifier.type === "ImportSpecifier" && specifier.imported.name === "untrack",
+        ),
+    ),
+    "компонент должен импортировать untrack из Svelte",
   );
+  const effect = ast.instance?.content.body.find(
+    (statement) =>
+      statement.type === "ExpressionStatement" &&
+      statement.expression.type === "CallExpression" &&
+      statement.expression.callee.type === "Identifier" &&
+      statement.expression.callee.name === "$effect" &&
+      statement.expression.arguments[0]?.type === "ArrowFunctionExpression" &&
+      statement.expression.arguments[0].body.type === "BlockStatement" &&
+      statement.expression.arguments[0].body.body.some(
+        (entry) =>
+          entry.type === "ExpressionStatement" &&
+          entry.expression.type === "CallExpression" &&
+          entry.expression.callee.type === "MemberExpression" &&
+          entry.expression.callee.object.type === "CallExpression" &&
+          entry.expression.callee.object.callee.type === "Identifier" &&
+          entry.expression.callee.object.callee.name === "getMessageBody",
+      ),
+  );
+  assert.ok(effect, "эффект загрузки письма должен существовать");
+  const statements = effect.expression.arguments[0].body.body;
+  const readsMessageId = statements.some(
+    (entry) =>
+      entry.type === "VariableDeclaration" &&
+      entry.declarations.some(
+        (declaration) =>
+          declaration.id.type === "Identifier" &&
+          declaration.id.name === "id" &&
+          declaration.init?.type === "Identifier" &&
+          declaration.init.name === "messageId",
+      ),
+  );
+  assert.ok(readsMessageId, "эффект должен зависеть от открытого письма");
+  const reset = statements.find(
+    (entry) =>
+      entry.type === "ExpressionStatement" &&
+      entry.expression.type === "AssignmentExpression" &&
+      entry.expression.left.type === "Identifier" &&
+      entry.expression.left.name === "unsub" &&
+      entry.expression.right.type === "CallExpression" &&
+      entry.expression.right.callee.type === "Identifier" &&
+      entry.expression.right.callee.name === "resetUnsubscribeState",
+  );
+  assert.ok(reset, "открытие письма должно сбрасывать состояние отписки");
+  const fetch = statements.find(
+    (entry) =>
+      entry.type === "ExpressionStatement" &&
+      entry.expression.type === "CallExpression" &&
+      entry.expression.callee.type === "MemberExpression" &&
+      entry.expression.callee.object.type === "CallExpression" &&
+      entry.expression.callee.object.callee.type === "Identifier" &&
+      entry.expression.callee.object.callee.name === "getMessageBody",
+  );
+  assert.ok(fetch && reset.end < fetch.start, "сброс должен предшествовать загрузке письма");
   assert.ok(
-    !/resetUnsubscribeState\(\s*unsub\s*\)/.test(body),
-    "чтение unsub внутри эффекта делает его зависимостью от самого себя",
+    statements.slice(0, statements.indexOf(reset)).every(
+      (entry) => entry.type === "VariableDeclaration" || entry.type === "ExpressionStatement",
+    ),
+    "сброс не должен зависеть от ветвления до загрузки письма",
   );
+
+  // Статическая проверка всего эффекта: отслеживаемые чтения unsub вызывают
+  // повторный запуск эффекта при записи в unsub. Пропускаем только callback untrack.
+  const trackedReads: number[] = [];
+  const returns: number[] = [];
+  function visit(node: any, parent?: any, key?: string): void {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child, parent, key);
+      return;
+    }
+    if (node.type === "ReturnStatement") returns.push(node.start);
+    if (node.type === "Identifier" && node.name === "unsub") {
+      const assignmentTarget =
+        parent?.type === "AssignmentExpression" && key === "left" && parent.operator === "=";
+      const propertyName = parent?.type === "Property" && key === "key" && !parent.computed;
+      if (!assignmentTarget && !propertyName) trackedReads.push(node.start);
+    }
+    if (
+      node.type === "CallExpression" &&
+      node.callee.type === "Identifier" &&
+      node.callee.name === "untrack" &&
+      node.arguments[0]?.type === "ArrowFunctionExpression"
+    ) {
+      for (const argument of node.arguments.slice(1)) visit(argument, node, "arguments");
+      return;
+    }
+    for (const [field, child] of Object.entries(node)) visit(child, node, field);
+  }
+  visit(effect.expression.arguments[0].body);
+  assert.deepEqual(trackedReads, [], "эффект не должен отслеживать чтения unsub");
+  assert.ok(
+    returns.every((position) => reset.end < position),
+    "сброс должен предшествовать любому раннему выходу из эффекта",
+  );
+
+  // Проверка поведения выполняет только выражение сброса, не весь эффект MessageViewer.
+  const resetStatement = source.slice(reset.start, reset.end);
+  const harness = compileModule(
+    `export function run(initialUnsubscribeState, resetUnsubscribeState, untrack) {
+      let messageId = $state(1);
+      let unsub = $state(initialUnsubscribeState());
+      let runs = 0;
+      const dispose = $effect.root(() => {
+        $effect(() => {
+          const id = messageId;
+          runs++;
+          ${resetStatement}
+        });
+      });
+      return {
+        snapshot: () => ({ runs, unsub }),
+        setUnsub: (value) => { unsub = value; },
+        open: (id) => { messageId = id; },
+        dispose,
+      };
+    }`,
+    { filename: "unsubscribe-effect-test.js", generate: "client" },
+  ).js.code.replace(
+    "from 'svelte/internal/client'",
+    `from '${import.meta.resolve("svelte/internal/client")}'`,
+  );
+  const { run } = await import(`data:text/javascript,${encodeURIComponent(harness)}`);
+  const instance = run(initialUnsubscribeState, resetUnsubscribeState, untrack);
+  try {
+    await tick();
+    assert.equal(instance.snapshot().runs, 1);
+    instance.setUnsub(failedAttempt());
+    await tick();
+    assert.equal(instance.snapshot().runs, 1, "изменение unsub не перезапускает эффект");
+    instance.open(2);
+    await tick();
+    assert.equal(instance.snapshot().runs, 2, "другое письмо запускает сброс один раз");
+    assert.equal(instance.snapshot().unsub.outcome, null);
+    assert.equal(instance.snapshot().unsub.open, false);
+    instance.setUnsub(failedAttempt());
+    await tick();
+    assert.equal(instance.snapshot().runs, 2, "новое состояние unsub не перезапускает эффект");
+    instance.open(1);
+    await tick();
+    assert.equal(instance.snapshot().runs, 3, "повторное открытие письма запускает сброс один раз");
+    assert.equal(instance.snapshot().unsub.outcome, null);
+    assert.equal(instance.snapshot().unsub.open, false);
+  } finally {
+    instance.dispose();
+  }
 });
 
 test("повторное открытие меню само по себе не запускает POST", () => {
