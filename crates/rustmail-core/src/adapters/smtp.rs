@@ -69,15 +69,39 @@ fn err_kind_text(err: &SmtpError) -> String {
     }
 }
 
+fn require_connected(result: CoreResult<bool>) -> CoreResult<()> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CoreError::Connection(
+            "SMTP-сервер не подтвердил проверку соединения (NOOP)".into(),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
 /// Собирает RFC 5322 / MIME сообщение. Bcc не попадает в заголовки письма.
 pub fn build_mime(mail: &OutboundMail) -> CoreResult<(Vec<u8>, OutboundEnvelope)> {
+    build_mime_with(mail, false)
+}
+
+/// Вариант для Gmail API: у REST-отправки нет отдельного SMTP-конверта,
+/// поэтому Bcc передаётся в заголовке raw (Gmail удаляет его при доставке).
+pub fn build_gmail_mime(mail: &OutboundMail) -> CoreResult<Vec<u8>> {
+    build_mime_with(mail, true).map(|(raw, _)| raw)
+}
+
+fn build_mime_with(mail: &OutboundMail, keep_bcc: bool) -> CoreResult<(Vec<u8>, OutboundEnvelope)> {
     let from = Mailbox::new(
         mail.from_name.clone(),
         mail.from_email
             .parse()
             .map_err(|_| CoreError::Invalid("некорректный адрес отправителя".into()))?,
     );
-    let mut builder = lettre::Message::builder()
+    let mut builder = lettre::Message::builder();
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
+    let mut builder = builder
         .from(from)
         .subject(mail.subject.clone())
         .message_id(Some(mail.message_id.clone()))
@@ -204,7 +228,9 @@ pub fn build_mime(mail: &OutboundMail) -> CoreResult<(Vec<u8>, OutboundEnvelope)
         }
     };
     let raw = message.formatted();
-    if raw.windows(23).any(|w| w.eq_ignore_ascii_case(b"\nbcc:")) || raw.starts_with(b"Bcc:") {
+    if !keep_bcc
+        && (raw.windows(23).any(|w| w.eq_ignore_ascii_case(b"\nbcc:")) || raw.starts_with(b"Bcc:"))
+    {
         return Err(CoreError::Integrity(
             "BCC оказался в видимых заголовках письма".into(),
         ));
@@ -237,8 +263,7 @@ pub struct SmtpTransport;
 impl MailTransport for SmtpTransport {
     async fn verify(&self, config: &SmtpConfig, creds: &SmtpCredentials) -> CoreResult<()> {
         let transport = build_transport(config, creds)?;
-        transport.test_connection().await.map_err(map_smtp_error)?;
-        Ok(())
+        require_connected(transport.test_connection().await.map_err(map_smtp_error))
     }
 
     async fn send(
@@ -252,7 +277,7 @@ impl MailTransport for SmtpTransport {
         // Проверка соединения и входа до передачи письма: её ошибка точно
         // означает, что письмо не отправлялось и повтор безопасен.
         let connect_started = std::time::Instant::now();
-        transport.test_connection().await.map_err(map_smtp_error)?;
+        require_connected(transport.test_connection().await.map_err(map_smtp_error))?;
         let smtp_connect_ms = connect_started.elapsed().as_millis() as u64;
         let from = envelope
             .from
@@ -288,5 +313,32 @@ impl MailTransport for SmtpTransport {
                 ),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_connected;
+    use crate::error::CoreError;
+
+    #[test]
+    fn smtp_noop_true_confirms_connection() {
+        assert!(require_connected(Ok(true)).is_ok());
+    }
+
+    #[test]
+    fn smtp_noop_false_is_not_success_or_auth_failure() {
+        let error = require_connected(Ok(false)).expect_err("NOOP без подтверждения");
+        assert!(matches!(error, CoreError::Connection(message) if message.contains("NOOP")));
+    }
+
+    #[test]
+    fn smtp_noop_error_keeps_its_classification() {
+        let error = require_connected(Err(CoreError::Tls("ошибка TLS".into())))
+            .expect_err("ошибка TLS должна сохраниться");
+        assert!(matches!(error, CoreError::Tls(_)));
+        let error = require_connected(Err(CoreError::Authentication("ошибка входа".into())))
+            .expect_err("ошибка входа должна сохраниться");
+        assert!(matches!(error, CoreError::Authentication(_)));
     }
 }

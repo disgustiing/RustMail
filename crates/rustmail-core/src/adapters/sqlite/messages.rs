@@ -172,7 +172,7 @@ impl MessageCursor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMessage {
     pub account_id: String,
     pub remote_uid: Option<i64>,
@@ -251,7 +251,7 @@ pub struct MessageBodyRecord {
     pub text_plain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAttachment {
     pub part_path: String,
     pub filename: String,
@@ -273,6 +273,24 @@ pub struct AttachmentRecord {
     pub content_id: Option<String>,
     pub is_inline: bool,
     pub blob_sha256: Option<String>,
+}
+
+/// Подготовленная вне видимого кэша запись нового поколения IMAP-папки.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedImapMessage {
+    pub message: NewMessage,
+    pub html_safe: Option<String>,
+    pub text_plain: String,
+    pub attachments: Vec<NewAttachment>,
+    pub raw_blob_size: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
+pub struct ImapLocation {
+    pub message_id: i64,
+    pub mailbox_id: i64,
+    pub uid_validity: i64,
+    pub uid: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +398,10 @@ impl MessageRepo {
         Self { pool }
     }
 
+    pub fn pool(&self) -> SqlitePool {
+        self.pool.clone()
+    }
+
     /// Вставляет письмо и строку message_search в одной транзакции.
     /// Если задан `blob_sha256`, вызывает [`BlobRepo::upsert_in_tx`], чтобы
     /// строка blobs и письмо появились атомарно (файл к этому моменту уже на диске).
@@ -388,9 +410,29 @@ impl MessageRepo {
         message: &NewMessage,
         blob_size: Option<i64>,
     ) -> CoreResult<MessageRecord> {
+        self.create_with_blob_at(message, blob_size, None).await
+    }
+
+    /// IMAP-письмо, его серверное расположение и видимая папка фиксируются вместе.
+    pub async fn create_imap_with_blob(
+        &self,
+        message: &NewMessage,
+        blob_size: Option<i64>,
+        mailbox_id: i64,
+    ) -> CoreResult<MessageRecord> {
+        self.create_with_blob_at(message, blob_size, Some(mailbox_id))
+            .await
+    }
+
+    async fn create_with_blob_at(
+        &self,
+        message: &NewMessage,
+        blob_size: Option<i64>,
+        imap_mailbox_id: Option<i64>,
+    ) -> CoreResult<MessageRecord> {
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|err| map_db_error("транзакция создания письма", err))?;
 
@@ -452,6 +494,45 @@ impl MessageRepo {
         .await
         .map_err(|err| map_db_error("индексация письма для поиска", err))?;
 
+        if let Some(mailbox_id) = imap_mailbox_id {
+            let uid = message
+                .remote_uid
+                .filter(|value| *value > 0)
+                .ok_or_else(|| CoreError::Invalid("у IMAP-письма нет UID".into()))?;
+            let validity = message
+                .uid_validity
+                .filter(|value| *value > 0)
+                .ok_or_else(|| CoreError::Invalid("у IMAP-письма нет UIDVALIDITY".into()))?;
+            let owner: Option<String> =
+                sqlx::query_scalar("SELECT account_id FROM mailboxes WHERE id = ?1")
+                    .bind(mailbox_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|err| map_db_error("проверка папки IMAP-письма", err))?;
+            if owner.as_deref() != Some(message.account_id.as_str()) {
+                return Err(CoreError::Invalid(
+                    "папка принадлежит другому аккаунту".into(),
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO imap_locations(message_id, mailbox_id, uid_validity, uid) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(id)
+            .bind(mailbox_id)
+            .bind(validity)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("создание расположения IMAP-письма", err))?;
+            sqlx::query("INSERT INTO message_labels(message_id, mailbox_id) VALUES (?1, ?2)")
+                .bind(id)
+                .bind(mailbox_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("привязка IMAP-письма к папке", err))?;
+        }
+
         tx.commit()
             .await
             .map_err(|err| map_db_error("фиксация создания письма", err))?;
@@ -463,6 +544,24 @@ impl MessageRepo {
 
     pub async fn create(&self, message: &NewMessage) -> CoreResult<MessageRecord> {
         self.create_with_blob(message, None).await
+    }
+
+    pub async fn find_by_rfc_message_id(
+        &self,
+        account_id: &str,
+        rfc_message_id: &str,
+    ) -> CoreResult<Option<MessageRecord>> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE account_id = ?1 AND rfc_message_id = ?2 AND remote_id IS NOT NULL \
+             ORDER BY id DESC LIMIT 1"
+        );
+        sqlx::query_as::<_, MessageRecord>(AssertSqlSafe(sql.as_str()))
+            .bind(account_id)
+            .bind(rfc_message_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| map_db_error("поиск письма по Message-ID", err))
     }
 
     pub async fn get(&self, id: i64) -> CoreResult<Option<MessageRecord>> {
@@ -477,24 +576,45 @@ impl MessageRepo {
     pub async fn find_by_remote_uid(
         &self,
         account_id: &str,
+        mailbox_id: i64,
         uid_validity: i64,
         remote_uid: i64,
     ) -> CoreResult<Option<MessageRecord>> {
-        let sql = format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages \
-             WHERE account_id = ?1 AND uid_validity = ?2 AND remote_uid = ?3 LIMIT 1"
-        );
-        sqlx::query_as::<_, MessageRecord>(AssertSqlSafe(sql.as_str()))
-            .bind(account_id)
-            .bind(uid_validity)
-            .bind(remote_uid)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|err| map_db_error("поиск письма по UID", err))
+        sqlx::query_as::<_, MessageRecord>(
+            "SELECT m.* FROM messages m \
+             JOIN imap_locations loc ON loc.message_id = m.id \
+             WHERE m.account_id = ?1 AND loc.mailbox_id = ?2 \
+               AND loc.uid_validity = ?3 AND loc.uid = ?4 LIMIT 1",
+        )
+        .bind(account_id)
+        .bind(mailbox_id)
+        .bind(uid_validity)
+        .bind(remote_uid)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_db_error("поиск письма по UID", err))
     }
 
     /// Ищет письмо аккаунта по SHA-256 исходного EML-блоба (для узнавания
     /// письма, перемещённого на сервере в другую папку с новым UID).
+    /// Ищет письмо аккаунта по провайдерскому id (Gmail message id).
+    pub async fn find_by_remote_id(
+        &self,
+        account_id: &str,
+        remote_id: &str,
+    ) -> CoreResult<Option<MessageRecord>> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE account_id = ?1 AND remote_id = ?2 LIMIT 1"
+        );
+        sqlx::query_as::<_, MessageRecord>(AssertSqlSafe(sql.as_str()))
+            .bind(account_id)
+            .bind(remote_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| map_db_error("поиск письма по remote id", err))
+    }
+
     pub async fn find_by_blob_sha(
         &self,
         account_id: &str,
@@ -512,15 +632,49 @@ impl MessageRepo {
             .map_err(|err| map_db_error("поиск письма по блобу", err))
     }
 
+    /// После MOVE повторно связываем только однозначное письмо уже в папке
+    /// назначения и без действующего IMAP-расположения.
+    pub async fn find_relocatable_imap_by_blob(
+        &self,
+        account_id: &str,
+        mailbox_id: i64,
+        blob_sha256: &str,
+    ) -> CoreResult<Option<MessageRecord>> {
+        let candidates: Vec<MessageRecord> = sqlx::query_as(
+            "SELECT m.* FROM messages m \
+             JOIN message_labels l ON l.message_id = m.id \
+             LEFT JOIN imap_locations loc ON loc.message_id = m.id \
+             WHERE m.account_id = ?1 AND l.mailbox_id = ?2 AND m.blob_sha256 = ?3 \
+               AND m.remote_id IS NULL AND loc.message_id IS NULL \
+               AND (SELECT COUNT(*) FROM message_labels x WHERE x.message_id = m.id) = 1 \
+             ORDER BY m.id LIMIT 2",
+        )
+        .bind(account_id)
+        .bind(mailbox_id)
+        .bind(blob_sha256)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("поиск перемещённого IMAP-письма", err))?;
+        Ok((candidates.len() == 1)
+            .then(|| candidates.into_iter().next())
+            .flatten())
+    }
+
     /// Переносит локальное письмо на новый серверный UID/UIDVALIDITY (после
     /// IMAP MOVE): строки вложений и тело сохраняются.
     pub async fn update_remote_location(
         &self,
         message_id: i64,
+        mailbox_id: i64,
         remote_uid: i64,
         uid_validity: i64,
         flags: i64,
     ) -> CoreResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("транзакция расположения IMAP-письма", err))?;
         let result = sqlx::query(
             "UPDATE messages SET remote_uid = ?2, uid_validity = ?3, flags = ?4 WHERE id = ?1",
         )
@@ -528,10 +682,392 @@ impl MessageRepo {
         .bind(remote_uid)
         .bind(uid_validity)
         .bind(flags)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|err| map_db_error("обновление UID письма", err))?;
+        if result.rows_affected() > 0 {
+            sqlx::query(
+                "INSERT INTO imap_locations(message_id, mailbox_id, uid_validity, uid) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(message_id) DO UPDATE SET \
+                 mailbox_id = excluded.mailbox_id, uid_validity = excluded.uid_validity, uid = excluded.uid",
+            )
+            .bind(message_id)
+            .bind(mailbox_id)
+            .bind(uid_validity)
+            .bind(remote_uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("обновление расположения IMAP-письма", err))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("фиксация расположения IMAP-письма", err))?;
         Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn imap_location(&self, message_id: i64) -> CoreResult<Option<ImapLocation>> {
+        sqlx::query_as::<_, ImapLocation>(
+            "SELECT message_id, mailbox_id, uid_validity, uid FROM imap_locations WHERE message_id = ?1",
+        )
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_db_error("чтение расположения IMAP-письма", err))
+    }
+
+    /// После MOVE прежний UID недействителен; новый узнаём при синхронизации назначения.
+    pub async fn clear_imap_location(&self, message_id: i64) -> CoreResult<()> {
+        sqlx::query("DELETE FROM imap_locations WHERE message_id = ?1")
+            .bind(message_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_db_error("сброс прежнего UID IMAP-письма", err))?;
+        Ok(())
+    }
+
+    /// Проверяет папку перед подготовкой нового поколения. Параллельный запуск
+    /// использует другой run_id и не может удалить его подготовленные строки.
+    pub async fn begin_imap_stage(&self, mailbox_id: i64, run_id: &str) -> CoreResult<()> {
+        // Другой запуск может ещё готовить это же поколение. Его строки нельзя
+        // стирать до проверки поколения и фиксации нашего запуска.
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mailboxes WHERE id = ?1")
+            .bind(mailbox_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| map_db_error("проверка папки для подготовки IMAP", err))?;
+        if exists != 1 || run_id.is_empty() {
+            return Err(CoreError::Invalid(
+                "некорректная подготовка IMAP-папки".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn stage_imap_message(
+        &self,
+        run_id: &str,
+        mailbox_id: i64,
+        prepared: &StagedImapMessage,
+    ) -> CoreResult<()> {
+        let uid = prepared
+            .message
+            .remote_uid
+            .filter(|value| *value > 0)
+            .ok_or_else(|| CoreError::Invalid("у подготовленного IMAP-письма нет UID".into()))?;
+        let payload = serde_json::to_vec(prepared)
+            .map_err(|_| CoreError::Storage("не удалось подготовить IMAP-письмо".into()))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("транзакция подготовки IMAP-письма", err))?;
+        sqlx::query(
+            "INSERT INTO imap_sync_stage(run_id, mailbox_id, uid, payload) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(run_id)
+        .bind(mailbox_id)
+        .bind(uid)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("подготовка IMAP-письма", err))?;
+        let raw_sha = prepared.message.blob_sha256.as_deref().ok_or_else(|| {
+            CoreError::Integrity("у подготовленного IMAP-письма нет блоба".into())
+        })?;
+        for sha in std::iter::once(raw_sha).chain(
+            prepared
+                .attachments
+                .iter()
+                .filter_map(|item| item.blob_sha256.as_deref()),
+        ) {
+            sqlx::query("INSERT OR IGNORE INTO imap_stage_blobs(run_id, mailbox_id, sha256) VALUES (?1, ?2, ?3)")
+                .bind(run_id)
+                .bind(mailbox_id)
+                .bind(sha)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("защита подготовленного IMAP-блоба", err))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("фиксация подготовки IMAP-письма", err))?;
+        Ok(())
+    }
+
+    pub async fn clear_imap_stage(&self, run_id: &str) -> CoreResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("транзакция очистки подготовки IMAP", err))?;
+        sqlx::query("DELETE FROM imap_stage_blobs WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("очистка ссылок подготовки IMAP", err))?;
+        sqlx::query("DELETE FROM imap_sync_stage WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("очистка подготовки IMAP-папки", err))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("фиксация очистки подготовки IMAP", err))?;
+        Ok(())
+    }
+
+    /// Меняет поколение папки вместе с письмами, связями, поиском и курсором.
+    /// До COMMIT другие соединения продолжают видеть старое поколение.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_imap_generation(
+        &self,
+        run_id: &str,
+        account_id: &str,
+        mailbox_id: i64,
+        old_validity: i64,
+        new_validity: i64,
+        uid_next: i64,
+        last_uid: Option<i64>,
+        now: i64,
+    ) -> CoreResult<(usize, usize, i64, i64)> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| map_db_error("транзакция смены UIDVALIDITY", err))?;
+        let current: Option<i64> = sqlx::query_scalar(
+            "SELECT uid_validity FROM mailboxes WHERE id = ?1 AND account_id = ?2",
+        )
+        .bind(mailbox_id)
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("проверка поколения IMAP-папки", err))?;
+        if current != Some(old_validity) {
+            return Err(CoreError::Integrity(
+                "поколение IMAP-папки изменилось во время подготовки".into(),
+            ));
+        }
+        let deleted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM message_labels WHERE mailbox_id = ?1")
+                .bind(mailbox_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("подсчёт старого поколения IMAP-папки", err))?;
+
+        // Сначала убираем поисковые строки только для писем без других папок.
+        sqlx::query(
+            "DELETE FROM message_search WHERE rowid IN (
+             SELECT m.id FROM messages m JOIN message_labels l ON l.message_id = m.id
+             WHERE l.mailbox_id = ?1 AND m.account_id = ?2 AND m.remote_id IS NULL
+             AND (SELECT COUNT(*) FROM message_labels x WHERE x.message_id = m.id) = 1)",
+        )
+        .bind(mailbox_id)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("очистка поиска старого поколения", err))?;
+        sqlx::query(
+            "DELETE FROM messages WHERE id IN (
+             SELECT m.id FROM messages m JOIN message_labels l ON l.message_id = m.id
+             WHERE l.mailbox_id = ?1 AND m.account_id = ?2 AND m.remote_id IS NULL
+             AND (SELECT COUNT(*) FROM message_labels x WHERE x.message_id = m.id) = 1)",
+        )
+        .bind(mailbox_id)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("удаление старого поколения IMAP-папки", err))?;
+        sqlx::query("DELETE FROM imap_locations WHERE mailbox_id = ?1")
+            .bind(mailbox_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("снятие прежних IMAP-расположений", err))?;
+        sqlx::query("DELETE FROM message_labels WHERE mailbox_id = ?1")
+            .bind(mailbox_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("снятие прежних связей с IMAP-папкой", err))?;
+
+        let mut stored = 0usize;
+        let mut after_uid = 0i64;
+        loop {
+            let page: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+                "SELECT uid, payload FROM imap_sync_stage \
+                 WHERE run_id = ?1 AND mailbox_id = ?2 AND uid > ?3 ORDER BY uid LIMIT 16",
+            )
+            .bind(run_id)
+            .bind(mailbox_id)
+            .bind(after_uid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("чтение подготовленных IMAP-писем", err))?;
+            if page.is_empty() {
+                break;
+            }
+            for (uid, payload) in page {
+                after_uid = uid;
+                let prepared: StagedImapMessage =
+                    serde_json::from_slice(&payload).map_err(|_| {
+                        CoreError::Integrity("подготовленное IMAP-письмо повреждено".into())
+                    })?;
+                let message = &prepared.message;
+                if message.account_id != account_id
+                    || message.remote_uid != Some(uid)
+                    || message.uid_validity != Some(new_validity)
+                    || message.remote_id.is_some()
+                {
+                    return Err(CoreError::Integrity(
+                        "подготовленное IMAP-письмо не соответствует папке".into(),
+                    ));
+                }
+                if let Some(sha) = &message.blob_sha256 {
+                    BlobRepo::upsert_in_tx(&mut tx, sha, prepared.raw_blob_size, now).await?;
+                }
+                let result = sqlx::query(
+                    "INSERT INTO messages(account_id, remote_uid, remote_id, uid_validity, \
+                     rfc_message_id, thread_key, subject, from_addr, to_addr, cc_addr, sent_at, size, \
+                     flags, has_attachments, has_remote_content, snippet, blob_sha256, \
+                     sanitizer_version, created_at, list_id, list_name, unsub_https, unsub_mailto, \
+                     unsub_one_click, list_archive, is_newsletter, newsletter_version) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
+                     ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                )
+                .bind(&message.account_id)
+                .bind(message.remote_uid)
+                .bind(&message.remote_id)
+                .bind(message.uid_validity)
+                .bind(&message.rfc_message_id)
+                .bind(&message.thread_key)
+                .bind(&message.subject)
+                .bind(&message.from_addr)
+                .bind(&message.to_addr)
+                .bind(&message.cc_addr)
+                .bind(message.sent_at)
+                .bind(message.size)
+                .bind(message.flags)
+                .bind(message.has_attachments)
+                .bind(message.has_remote_content)
+                .bind(&message.snippet)
+                .bind(&message.blob_sha256)
+                .bind(message.sanitizer_version)
+                .bind(message.created_at)
+                .bind(&message.newsletter.list_id)
+                .bind(&message.newsletter.list_name)
+                .bind(&message.newsletter.unsubscribe_https)
+                .bind(&message.newsletter.unsubscribe_mailto)
+                .bind(message.newsletter.one_click)
+                .bind(&message.newsletter.list_archive)
+                .bind(message.newsletter.is_newsletter)
+                .bind(message.newsletter_version)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("запись нового IMAP-письма", err))?;
+                let id = result.last_insert_rowid();
+                sqlx::query(
+                    "INSERT INTO message_search(rowid, subject, sender, recipients, body) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .bind(id)
+                .bind(&message.subject)
+                .bind(&message.from_addr)
+                .bind(format!("{} {}", message.to_addr, message.cc_addr))
+                .bind(&prepared.text_plain)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("поиск нового IMAP-письма", err))?;
+                sqlx::query(
+                    "INSERT INTO message_bodies(message_id, html_safe, text_plain) VALUES (?1, ?2, ?3)",
+                )
+                .bind(id)
+                .bind(&prepared.html_safe)
+                .bind(&prepared.text_plain)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("тело нового IMAP-письма", err))?;
+                for attachment in &prepared.attachments {
+                    if let Some(sha) = &attachment.blob_sha256 {
+                        BlobRepo::upsert_in_tx(&mut tx, sha, attachment.size, now).await?;
+                    }
+                    sqlx::query(
+                        "INSERT INTO attachments(message_id, part_path, filename, mime, size, content_id, is_inline, blob_sha256) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .bind(id)
+                    .bind(&attachment.part_path)
+                    .bind(&attachment.filename)
+                    .bind(&attachment.mime)
+                    .bind(attachment.size)
+                    .bind(&attachment.content_id)
+                    .bind(attachment.is_inline)
+                    .bind(&attachment.blob_sha256)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| map_db_error("вложение нового IMAP-письма", err))?;
+                }
+                sqlx::query(
+                    "INSERT INTO imap_locations(message_id, mailbox_id, uid_validity, uid) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(id)
+                .bind(mailbox_id)
+                .bind(new_validity)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_db_error("расположение нового IMAP-письма", err))?;
+                sqlx::query("INSERT INTO message_labels(message_id, mailbox_id) VALUES (?1, ?2)")
+                    .bind(id)
+                    .bind(mailbox_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| map_db_error("связь нового IMAP-письма с папкой", err))?;
+                stored += 1;
+            }
+        }
+        let (total, unread): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 THEN 1 ELSE 0 END), 0) \
+             FROM messages m JOIN message_labels l ON l.message_id = m.id WHERE l.mailbox_id = ?1",
+        )
+        .bind(mailbox_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("счётчики нового поколения IMAP-папки", err))?;
+        let updated = sqlx::query(
+            "UPDATE mailboxes SET uid_validity = ?3, uid_next = ?4, last_uid = ?5, \
+             last_sync_at = ?6, total_count = ?7, unread_count = ?8 \
+             WHERE id = ?1 AND account_id = ?2 AND uid_validity = ?9",
+        )
+        .bind(mailbox_id)
+        .bind(account_id)
+        .bind(new_validity)
+        .bind(uid_next)
+        .bind(last_uid)
+        .bind(now)
+        .bind(total)
+        .bind(unread)
+        .bind(old_validity)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("курсор нового поколения IMAP-папки", err))?;
+        if updated.rows_affected() != 1 {
+            return Err(CoreError::Integrity(
+                "поколение IMAP-папки изменилось до фиксации".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM imap_stage_blobs WHERE mailbox_id = ?1")
+            .bind(mailbox_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("очистка ссылок завершённой подготовки IMAP", err))?;
+        sqlx::query("DELETE FROM imap_sync_stage WHERE mailbox_id = ?1")
+            .bind(mailbox_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("очистка завершённой подготовки IMAP-папки", err))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("фиксация нового поколения IMAP-папки", err))?;
+        Ok((deleted as usize, stored, total, unread))
     }
 
     /// Удаляет все письма, привязанные к папке (при смене UIDVALIDITY).
@@ -697,17 +1233,34 @@ impl MessageRepo {
         MessageCursor::from_record(sort, filter, record)
     }
 
+    /// id непрочитанных писем папки (для массовой отметки Gmail `UNREAD`).
+    pub async fn unread_ids_in_mailbox(&self, mailbox_id: i64) -> CoreResult<Vec<i64>> {
+        let seen = i64::from(crate::domain::message::Flags::SEEN.bits());
+        sqlx::query_scalar(
+            "SELECT m.id FROM messages m JOIN message_labels ml ON ml.message_id = m.id \
+             WHERE ml.mailbox_id = ?1 AND (m.flags & ?2) = 0 ORDER BY m.id",
+        )
+        .bind(mailbox_id)
+        .bind(seen)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("список непрочитанных писем папки", err))
+    }
+
     /// Письма папки с данным UIDVALIDITY и удалёнными UID (для сверки флагов).
     pub async fn list_for_flag_sync(
         &self,
         account_id: &str,
+        mailbox_id: i64,
         uid_validity: i64,
     ) -> CoreResult<Vec<(i64, i64, i64)>> {
         sqlx::query_as::<_, (i64, i64, i64)>(
-            "SELECT id, remote_uid, flags FROM messages \
-             WHERE account_id = ?1 AND uid_validity = ?2 AND remote_uid IS NOT NULL",
+            "SELECT m.id, loc.uid, m.flags FROM messages m \
+             JOIN imap_locations loc ON loc.message_id = m.id \
+             WHERE m.account_id = ?1 AND loc.mailbox_id = ?2 AND loc.uid_validity = ?3",
         )
         .bind(account_id)
+        .bind(mailbox_id)
         .bind(uid_validity)
         .fetch_all(&self.pool)
         .await

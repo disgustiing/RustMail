@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::adapters::sqlite::{AccountRecord, AccountRepo, MailboxRepo, NewMailbox};
-use crate::domain::account::ImapSecurity;
+use crate::domain::account::{AuthKind, ImapSecurity};
 use crate::domain::mailbox::{resolve_archive_index, resolve_drafts_index, MailboxRole};
 use crate::error::{CoreError, CoreResult};
 use crate::ports::imap::{ImapCredentials, ImapEndpoint, ImapProbe, RemoteMailbox};
@@ -101,9 +101,12 @@ pub fn smtp_secret_ref(account_id: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
     pub id: String,
+    pub backend: String,
+    pub gmail_permission: crate::domain::account::GmailPermission,
     pub email: String,
     pub display_name: Option<String>,
     pub username: String,
+    pub auth_kind: AuthKind,
     pub imap_host: String,
     pub imap_port: u16,
     pub imap_security: ImapSecurity,
@@ -234,7 +237,7 @@ impl AccountService {
                 (!name.is_empty()).then(|| name.to_string())
             },
             kind: "imap".into(),
-            auth_kind: "password".into(),
+            auth_kind: AuthKind::Password,
             username: credentials.username.clone(),
             secret_ref,
             imap_host: Some(endpoint.host.clone()),
@@ -254,6 +257,11 @@ impl AccountService {
             is_enabled: true,
             created_at: now_ts(),
             updated_at: now_ts(),
+            oauth_provider: None,
+            oauth_subject: None,
+            oauth_secret_ref: None,
+            oauth_secret_version: None,
+            oauth_status: crate::domain::account::OAuthStatus::Active,
         };
 
         if let Err(err) = self.persist(&record, &remote).await {
@@ -306,6 +314,7 @@ impl AccountService {
             .get(id)
             .await?
             .ok_or_else(|| CoreError::NotFound("аккаунт не найден".into()))?;
+        let secret_ref = record.password_secret_ref()?;
         let host = record
             .imap_host
             .clone()
@@ -321,7 +330,7 @@ impl AccountService {
             .ok_or_else(|| CoreError::Invalid("неизвестный режим соединения".into()))?;
         let password = self
             .secrets
-            .get(&record.secret_ref)?
+            .get(secret_ref)?
             .ok_or_else(|| CoreError::Secret("секрет аккаунта не найден".into()))?;
         let remote = self
             .probe
@@ -366,14 +375,74 @@ impl AccountService {
             .get(id)
             .await?
             .ok_or_else(|| CoreError::NotFound("аккаунт не найден".into()))?;
-        let deleted = self.accounts.delete(id).await?;
-        if deleted {
-            self.secrets.delete(&record.secret_ref)?;
-            if let Some(smtp_ref) = record.smtp_secret_ref.as_deref() {
-                self.secrets.delete(smtp_ref)?;
+        // Секрет удаляется только для известного типа (OAuth) и только если
+        // ссылка принадлежит этому аккаунту; парольные ссылки OAuth не трогает.
+        crate::services::oauth::token_manager::deletable_oauth_secret(&record)?;
+        match record.auth_kind {
+            AuthKind::Oauth2 => {
+                // Строка аккаунта и ссылка на удаляемый секрет фиксируются в
+                // одной транзакции: сбой SecretStore не теряет информацию о
+                // ключе, очередь будет повторена позже.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let Some(secret_ref) = self.accounts.delete_with_secret_tombstone(id, now).await?
+                else {
+                    return Ok(());
+                };
+                self.delete_pending_secret(&secret_ref).await;
+            }
+            AuthKind::Password => {
+                // Парольный путь не меняется: прежний порядок и ошибки.
+                if self.accounts.delete(id).await? {
+                    self.secrets.delete(&record.secret_ref)?;
+                    if let Some(smtp_ref) = record.smtp_secret_ref.as_deref() {
+                        self.secrets.delete(smtp_ref)?;
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Повторяет отложенное удаление OAuth-секретов из очереди
+    /// `oauth_secret_deletions`. Возвращает число успешно удалённых.
+    pub async fn retry_pending_secret_deletions(&self) -> CoreResult<usize> {
+        let pending = self.accounts.pending_secret_deletions().await?;
+        let mut removed = 0;
+        for (secret_ref, account_id) in pending {
+            // Удаляется только ключ OAuth-секрета этого же аккаунта: чужая
+            // или неизвестная запись очереди не должна стирать пароль/секрет
+            // другого аккаунта.
+            if !crate::domain::account::is_owned_oauth_secret_key(&account_id, &secret_ref) {
+                tracing::warn!("пропущена некорректная запись очереди удаления OAuth-секрета");
+                continue;
+            }
+            if self.delete_pending_secret(&secret_ref).await {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Пытается удалить секрет из очереди. При успехе убирает запись из
+    /// очереди; при сбое оставляет её для повторной попытки и не скрывает
+    /// ошибку от остальных операций (в лог уходит только категория ошибки,
+    /// не секрет).
+    async fn delete_pending_secret(&self, secret_ref: &str) -> bool {
+        match self.secrets.delete(secret_ref) {
+            Ok(()) => {
+                if let Err(err) = self.accounts.remove_secret_deletion(secret_ref).await {
+                    tracing::warn!(error = %err, "не удалось обновить очередь удаления OAuth-секрета");
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "не удалось удалить OAuth-секрет; повтор позже");
+                false
+            }
+        }
     }
 
     /// Сохраняет отдельную SMTP-конфигурацию аккаунта. Пароль пишется только
@@ -388,6 +457,7 @@ impl AccountService {
             .get(account_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("аккаунт не найден".into()))?;
+        record.require_password_auth()?;
         let host = input.host.trim().to_string();
         if !valid_host(&host) {
             return Err(CoreError::Invalid("некорректное имя SMTP-сервера".into()));
@@ -467,9 +537,20 @@ impl AccountService {
         }
         Ok(AccountView {
             id: record.id.clone(),
+            backend: crate::services::sync_backend::backend_for(record)
+                .map(|backend| backend.as_str().to_string())
+                .unwrap_or_else(|_| "unsupported".into()),
+            gmail_permission: if record.kind == "gmail"
+                && record.oauth_status == crate::domain::account::OAuthStatus::Active
+            {
+                self.accounts.gmail_permission(&record.id).await?
+            } else {
+                crate::domain::account::GmailPermission::Unknown
+            },
             email: record.email.clone(),
             display_name: record.display_name.clone(),
             username: record.username.clone(),
+            auth_kind: record.auth_kind,
             imap_host: record.imap_host.clone().unwrap_or_default(),
             imap_port: record.imap_port.map(|p| p as u16).unwrap_or(993),
             imap_security: security,
@@ -487,11 +568,12 @@ impl AccountService {
                         .smtp_auth
                         .clone()
                         .unwrap_or_else(|| "password".into()),
-                    has_password: record
-                        .smtp_secret_ref
-                        .as_deref()
-                        .map(|r| self.secrets.get(r).ok().flatten().is_some())
-                        .unwrap_or(false),
+                    has_password: record.auth_kind == AuthKind::Password
+                        && record
+                            .smtp_secret_ref
+                            .as_deref()
+                            .map(|r| self.secrets.get(r).ok().flatten().is_some())
+                            .unwrap_or(false),
                 }),
                 _ => None,
             },
@@ -540,9 +622,12 @@ mod tests {
         assert!(!format!("{input:?}").contains("super-secret-password"));
         let view = AccountView {
             id: "id".into(),
+            backend: "imap".into(),
+            gmail_permission: crate::domain::account::GmailPermission::Unknown,
             email: "user@example.com".into(),
             display_name: None,
             username: "user".into(),
+            auth_kind: AuthKind::Password,
             imap_host: "imap.example.com".into(),
             imap_port: 993,
             imap_security: ImapSecurity::Tls,
@@ -551,7 +636,8 @@ mod tests {
             mailboxes: Vec::new(),
         };
         let json = serde_json::to_string(&view).unwrap();
-        assert!(!json.contains("password"));
+        assert!(!json.contains("super-secret-password"));
         assert!(!json.contains("secret_ref"));
+        assert!(json.contains("\"authKind\":\"password\""));
     }
 }

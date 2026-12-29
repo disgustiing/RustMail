@@ -56,6 +56,7 @@ pub enum Reject {
     Scheme,
     Credentials,
     NoHost,
+    OAuthEndpoint,
 }
 
 impl Reject {
@@ -68,6 +69,7 @@ impl Reject {
             Reject::Scheme => "link_scheme",
             Reject::Credentials => "link_credentials",
             Reject::NoHost => "link_no_host",
+            Reject::OAuthEndpoint => "oauth_url_rejected",
         }
     }
 
@@ -80,6 +82,7 @@ impl Reject {
             Reject::Scheme => "Разрешены только адреса http, https и mailto",
             Reject::Credentials => "Адрес с логином и паролем не открывается",
             Reject::NoHost => "У адреса нет хоста",
+            Reject::OAuthEndpoint => "Разрешён только адрес авторизации Google по HTTPS",
         }
     }
 
@@ -310,6 +313,54 @@ pub(crate) fn open_validated(
         decision: LinkDecision::Opened,
         href: link.href.clone(),
         host: link.host.clone(),
+    })
+}
+
+const MAX_OAUTH_URL_LEN: usize = 4096;
+const GOOGLE_OAUTH_HOST: &str = "accounts.google.com";
+const GOOGLE_OAUTH_PATH: &str = "/o/oauth2/v2/auth";
+
+/// Узкий allowlist для authorization URL Google OAuth: только HTTPS,
+/// `accounts.google.com`, путь `/o/oauth2/v2/auth`, без логина/пароля,
+/// порта и фрагмента. Произвольные адреса из frontend сюда не открываются.
+pub fn validate_google_oauth_url(raw: &str) -> Result<String, Reject> {
+    if raw.is_empty() {
+        return Err(Reject::Empty);
+    }
+    if raw.len() > MAX_OAUTH_URL_LEN {
+        return Err(Reject::TooLong);
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(Reject::ControlChars);
+    }
+    let url = Url::parse(raw).map_err(|_| Reject::Unparsable)?;
+    if url.scheme() != "https" {
+        return Err(Reject::OAuthEndpoint);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Reject::Credentials);
+    }
+    if url.host_str() != Some(GOOGLE_OAUTH_HOST)
+        || url.port().is_some()
+        || url.path() != GOOGLE_OAUTH_PATH
+        || url.fragment().is_some()
+    {
+        return Err(Reject::OAuthEndpoint);
+    }
+    Ok(url.to_string())
+}
+
+/// Открывает проверенный authorization URL Google в системном браузере.
+/// Не является IPC-командой: вызывается только из прикладной цепочки OAuth.
+pub(crate) fn open_google_oauth_url(raw: &str) -> Result<(), CommandError> {
+    let url = validate_google_oauth_url(raw)
+        .map_err(|reject| CommandError::new(reject.code(), reject.message()))?;
+    platform::open(&url).map_err(|error| {
+        tracing::warn!(%error, "оболочка не смогла открыть браузер для OAuth");
+        CommandError::new(
+            "oauth_browser_failed",
+            "Не удалось открыть системный браузер",
+        )
     })
 }
 
@@ -559,5 +610,29 @@ mod tests {
             link.href,
             "https://xn--e1afmkfd.xn--p1ai/%D0%BF%D1%83%D1%82%D1%8C"
         );
+    }
+
+    #[test]
+    fn oauth_url_allowlist_accepts_only_google_auth_endpoint() {
+        let ok = "https://accounts.google.com/o/oauth2/v2/auth?client_id=a.b&response_type=code&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fcallback";
+        assert_eq!(validate_google_oauth_url(ok).unwrap(), ok);
+
+        for bad in [
+            "http://accounts.google.com/o/oauth2/v2/auth?x=1",
+            "https://accounts.google.com/o/oauth2/v2/auth?x=1#frag",
+            "https://accounts.google.com/o/oauth2/v2/auth/extra",
+            "https://accounts.google.com/other",
+            "https://evil.example/o/oauth2/v2/auth?x=1",
+            "https://accounts.google.com:8443/o/oauth2/v2/auth",
+            "https://user:pass@accounts.google.com/o/oauth2/v2/auth",
+            "http://127.0.0.1:5555/callback",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                validate_google_oauth_url(bad).is_err(),
+                "должен быть отклонён: {bad}"
+            );
+        }
     }
 }

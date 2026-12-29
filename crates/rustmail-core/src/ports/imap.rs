@@ -94,6 +94,14 @@ pub struct FetchOutcome {
     pub failures: Vec<FetchFailure>,
 }
 
+/// Список существующих UID выбранной папки без тел писем.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UidIndex {
+    pub uid_validity: u32,
+    pub uid_next: u32,
+    pub uids: Vec<u32>,
+}
+
 /// Запрос инкрементального получения новой почты из папки.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
@@ -104,6 +112,10 @@ pub struct FetchRequest {
     pub known_uid_validity: Option<u32>,
     /// Последний успешно сохранённый UID.
     pub last_uid: Option<u32>,
+    /// При смене UIDVALIDITY первая порция ограничивается этим числом UID.
+    pub reset_batch_size: u32,
+    /// Явный ограниченный диапазон следующей порции нового поколения.
+    pub uid_range: Option<(u32, u32)>,
 }
 
 /// Запрос сверки флагов существующих писем: `UID FETCH 1:* (UID FLAGS)`.
@@ -159,10 +171,41 @@ pub struct DeleteRequest {
     pub uids: Vec<u32>,
 }
 
+/// Cleanup of a RustMail-owned server draft. UID is only a hint: the adapter
+/// checks UIDVALIDITY and the exact RFC Message-ID before deleting anything.
+#[derive(Debug, Clone)]
+pub struct DraftCopyRequest {
+    pub endpoint: ImapEndpoint,
+    pub credentials: ImapCredentials,
+    pub mailbox_remote_key: String,
+    pub message_id: String,
+    /// RustMail-owned headers identifying the exact APPEND attempt and bytes.
+    pub operation_id: Option<String>,
+    pub content_fingerprint: Option<String>,
+    pub known_uid: Option<u32>,
+    pub known_uid_validity: Option<u32>,
+    /// False requires the searched unique copy to match the known UID and
+    /// UIDVALIDITY (used when replacing a draft).
+    pub allow_search_fallback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftCopyLocation {
+    pub uid_validity: u32,
+    pub uid: u32,
+}
+
 #[async_trait]
 pub trait ImapFetch: Send + Sync {
     /// SELECT папки и UID FETCH новых писем (UID > last_uid).
     async fn fetch_since(&self, request: FetchRequest) -> CoreResult<FetchOutcome>;
+
+    /// SELECT и UID FETCH флагов для ограниченной по памяти замены поколения.
+    async fn fetch_uid_index(&self, _request: FetchFlagsRequest) -> CoreResult<UidIndex> {
+        Err(crate::error::CoreError::Unsupported(
+            "IMAP-индекс UID не поддерживается",
+        ))
+    }
 
     /// `UID STORE <uid> +FLAGS.SILENT (\Seen)` после SELECT папки.
     async fn mark_seen(&self, request: StoreSeenRequest) -> CoreResult<()>;
@@ -176,6 +219,24 @@ pub trait ImapFetch: Send + Sync {
     /// `UID STORE +FLAGS.SILENT (\Deleted)` и затем `UID EXPUNGE`/`EXPUNGE`.
     /// Успех означает, что сервер принял обе команды.
     async fn delete_messages(&self, request: DeleteRequest) -> CoreResult<()>;
+
+    /// Find a unique server draft by Message-ID, within the selected mailbox.
+    async fn locate_draft_copy(
+        &self,
+        _request: DraftCopyRequest,
+    ) -> CoreResult<Option<DraftCopyLocation>> {
+        Err(crate::error::CoreError::Unsupported(
+            "поиск IMAP-черновика не поддерживается",
+        ))
+    }
+
+    /// Delete only after checking mailbox, current UIDVALIDITY and exact Message-ID.
+    /// False means a complete search proved the copy is no longer in that mailbox.
+    async fn delete_draft_copy(&self, _request: DraftCopyRequest) -> CoreResult<bool> {
+        Err(crate::error::CoreError::Unsupported(
+            "проверенное удаление IMAP-черновика не поддерживается",
+        ))
+    }
 
     /// `UID FETCH 1:* (UID FLAGS)` — свежие флаги всех писем папки без тел.
     /// По умолчанию пусто: реализации без поддержки флагов не ломаются.

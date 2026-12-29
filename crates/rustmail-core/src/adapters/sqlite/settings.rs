@@ -49,4 +49,14 @@ impl SettingsRepo {
             .map_err(|err| map_db_error("settings.commit", err))?;
         Ok(())
     }
+
+    /// Удаляет один ключ; `Ok(false)`, если строки с таким ключом не было.
+    pub async fn delete(&self, key: &str) -> CoreResult<bool> {
+        let result = sqlx::query("DELETE FROM settings WHERE key = ?1")
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_db_error("settings.delete", err))?;
+        Ok(result.rows_affected() > 0)
+    }
 }

@@ -374,12 +374,47 @@ export interface SmtpSettingsInput {
   password: string;
 }
 
+/** Публичная конфигурация Google OAuth: Client ID не является секретом. */
+/** Доступно ли подключение Google в этой сборке; credentials в UI не передаются. */
+export interface GoogleOAuthConfig {
+  configured: boolean;
+}
+
+/** Итог синхронизации Gmail (без токенов и тел писем). */
+export interface GmailSyncSummary {
+  accountId: string;
+  mode: "full" | "history" | string;
+  labels: number;
+  added: number;
+  updated: number;
+  deleted: number;
+  historyId: string;
+}
+
+/** Результат запуска входа Google: только номер попытки для отмены. */
+export interface GoogleLoginStarted {
+  attemptId: number;
+}
+
+/** Безопасное событие завершения входа Google; токенов здесь нет. */
+export interface GoogleLoginFinished {
+  attemptId: number;
+  status: "connected" | "cancelled" | "error";
+  accountId: string | null;
+  email: string | null;
+  code: string | null;
+  message: string | null;
+}
+
 /** Сохранённый аккаунт. Пароль и secret_ref сюда не входят. */
 export interface AccountView {
+  gmailPermission: "unknown" | "read_only" | "read_write";
   id: string;
+  backend: "imap" | "gmail_rest" | "unsupported";
   email: string;
   displayName: string | null;
   username: string;
+  authKind: AuthKind;
   imapHost: string;
   imapPort: number;
   imapSecurity: ImapSecurity;
@@ -401,6 +436,8 @@ export interface OutgoingInput {
   html: string | null;
   inReplyTo?: string | null;
   references?: string[];
+  replyToMessageId?: number | null;
+  forwardMessageId?: number | null;
 }
 
 /** Итог сохранения копии в «Отправленные» (не влияет на успех SMTP). */
@@ -467,6 +504,9 @@ export interface DraftView {
   references?: string[];
   syncedToServer: boolean;
   syncError: string | null;
+  sendState: "active" | "syncing" | "deleting" | "sending" | "indeterminate" | "sent_pending_cleanup";
+  contentRevision: number;
+  recoveryRequired: boolean;
   updatedAt: number;
 }
 

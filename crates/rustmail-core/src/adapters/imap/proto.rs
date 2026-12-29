@@ -317,6 +317,179 @@ impl<S: Read + Write> Session<S> {
         }
     }
 
+    /// A SEARCH result is only a candidate. Fetch and compare the exact
+    /// Message-ID before returning a UID that may be used for deletion.
+    fn verified_draft_uid(
+        &mut self,
+        uid: u32,
+        message_id: &str,
+        marker: Option<(&str, &str)>,
+    ) -> CoreResult<bool> {
+        let mut found = Vec::new();
+        let mut failures = Vec::new();
+        let section = if marker.is_some() {
+            "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID X-RUSTMAIL-DRAFT-OPERATION X-RUSTMAIL-DRAFT-CONTENT-SHA256)]"
+        } else {
+            "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
+        };
+        let skipped =
+            self.uid_fetch_section(&uid.to_string(), section, &mut found, &mut failures)?;
+        if skipped != 0 || !failures.is_empty() || found.len() > 1 {
+            return Err(CoreError::Protocol(
+                "не удалось проверить идентичность серверного черновика".into(),
+            ));
+        }
+        let Some(message) = found.first() else {
+            return Ok(false);
+        };
+        if message.uid != uid {
+            return Err(CoreError::Protocol(
+                "сервер вернул другой UID черновика".into(),
+            ));
+        }
+        let actual = mail_parser::MessageParser::new()
+            .parse(&message.raw)
+            .and_then(|parsed| parsed.message_id().map(str::to_owned));
+        let id_matches = actual.as_deref().is_some_and(|actual| {
+            actual.trim_matches(['<', '>']) == message_id.trim_matches(['<', '>'])
+        });
+        if !id_matches {
+            return Ok(false);
+        }
+        let Some((operation_id, fingerprint)) = marker else {
+            return Ok(true);
+        };
+        let header = String::from_utf8_lossy(&message.raw);
+        let values = |name: &str| -> Vec<String> {
+            header
+                .lines()
+                .filter_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_string())
+                })
+                .collect()
+        };
+        Ok(values("X-RustMail-Draft-Operation") == [operation_id]
+            && values("X-RustMail-Draft-Content-SHA256") == [fingerprint])
+    }
+
+    fn search_unique_draft_uid(
+        &mut self,
+        message_id: &str,
+        marker: Option<(&str, &str)>,
+    ) -> CoreResult<Option<u32>> {
+        let quoted = quote(message_id)?;
+        let reply = self.command(&format!("UID SEARCH HEADER Message-ID {quoted}"))?;
+        if reply.status != Status::Ok {
+            return Err(CoreError::Protocol(
+                "сервер отклонил поиск черновика по Message-ID".into(),
+            ));
+        }
+        let mut candidates = Vec::new();
+        for line in reply.untagged {
+            let text = String::from_utf8_lossy(&line);
+            let Some(rest) = text.strip_prefix("* SEARCH") else {
+                continue;
+            };
+            for item in rest.split_whitespace() {
+                let uid = item.parse::<u32>().map_err(|_| {
+                    CoreError::Protocol("некорректный результат поиска черновика".into())
+                })?;
+                if uid == 0 {
+                    return Err(CoreError::Protocol("некорректный UID черновика".into()));
+                }
+                candidates.push(uid);
+                if candidates.len() > 1 {
+                    return Err(CoreError::Protocol(
+                        "найдено несколько серверных копий черновика; очистка требует проверки"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        let Some(uid) = candidates.first().copied() else {
+            return Ok(None);
+        };
+        if !self.verified_draft_uid(uid, message_id, marker)? {
+            return Err(CoreError::Protocol(
+                "поиск вернул письмо с другим Message-ID".into(),
+            ));
+        }
+        Ok(Some(uid))
+    }
+
+    pub fn locate_draft_copy(
+        &mut self,
+        remote_key: &str,
+        message_id: &str,
+    ) -> CoreResult<Option<(u32, u32)>> {
+        let selected = self.select_mailbox(remote_key)?;
+        let uid = self.search_unique_draft_uid(message_id, None)?;
+        Ok(uid.map(|uid| (selected.uid_validity, uid)))
+    }
+
+    pub fn locate_draft_copy_verified(
+        &mut self,
+        remote_key: &str,
+        message_id: &str,
+        marker: (&str, &str),
+    ) -> CoreResult<Option<(u32, u32)>> {
+        let selected = self.select_mailbox(remote_key)?;
+        let uid = self.search_unique_draft_uid(message_id, Some(marker))?;
+        Ok(uid.map(|uid| (selected.uid_validity, uid)))
+    }
+
+    pub fn delete_draft_copy(
+        &mut self,
+        remote_key: &str,
+        message_id: &str,
+        known_uid: Option<u32>,
+        known_uid_validity: Option<u32>,
+        allow_search_fallback: bool,
+    ) -> CoreResult<bool> {
+        let selected = self.select_mailbox(remote_key)?;
+        // Always enumerate matching copies. A valid known UID alone does not
+        // prove there is no second copy with the same Message-ID.
+        let uid = self.search_unique_draft_uid(message_id, None)?;
+        let Some(uid) = uid else {
+            return Ok(false);
+        };
+        if !allow_search_fallback
+            && (known_uid != Some(uid) || known_uid_validity != Some(selected.uid_validity))
+        {
+            return Err(CoreError::Protocol(
+                "UIDVALIDITY или UID старого черновика не подтверждены".into(),
+            ));
+        }
+        self.delete_messages(&[uid])?;
+        Ok(true)
+    }
+
+    pub fn delete_draft_copy_verified(
+        &mut self,
+        remote_key: &str,
+        message_id: &str,
+        marker: (&str, &str),
+        known_uid: Option<u32>,
+        known_uid_validity: Option<u32>,
+        allow_search_fallback: bool,
+    ) -> CoreResult<bool> {
+        let selected = self.select_mailbox(remote_key)?;
+        let Some(uid) = self.search_unique_draft_uid(message_id, Some(marker))? else {
+            return Ok(false);
+        };
+        if !allow_search_fallback
+            && (known_uid != Some(uid) || known_uid_validity != Some(selected.uid_validity))
+        {
+            return Err(CoreError::Protocol(
+                "UIDVALIDITY или UID старого черновика не подтверждены".into(),
+            ));
+        }
+        self.delete_messages(&[uid])?;
+        Ok(true)
+    }
+
     /// `APPEND "mailbox" (\Seen) {len}`: загружает готовое MIME-письмо в папку.
     pub fn append_message(
         &mut self,
@@ -385,8 +558,18 @@ impl<S: Read + Write> Session<S> {
         out: &mut Vec<FetchedMessage>,
         failures: &mut Vec<FetchFailure>,
     ) -> CoreResult<usize> {
+        self.uid_fetch_section(range, "BODY.PEEK[]", out, failures)
+    }
+
+    fn uid_fetch_section(
+        &mut self,
+        range: &str,
+        section: &str,
+        out: &mut Vec<FetchedMessage>,
+        failures: &mut Vec<FetchFailure>,
+    ) -> CoreResult<usize> {
         let tag = self.next_tag();
-        let line = format!("{tag} UID FETCH {range} (UID FLAGS BODY.PEEK[])");
+        let line = format!("{tag} UID FETCH {range} (UID FLAGS {section})");
         self.write_line(&line)?;
         let prefix = format!("{tag} ");
         let mut skipped = 0usize;
@@ -491,9 +674,10 @@ impl<S: Read + Write> Session<S> {
             if !upper.starts_with("* ") || !upper.contains(" FETCH ") {
                 continue;
             }
-            if let Some(uid) = parse_uid_from_text(&text) {
-                out.push((uid, parse_flags_from_text(&text, &upper)));
-            }
+            let uid = parse_uid_from_text(&text).ok_or_else(|| {
+                CoreError::Protocol("ответ списка IMAP UID не содержит UID".into())
+            })?;
+            out.push((uid, parse_flags_from_text(&text, &upper)));
         }
     }
 
@@ -1383,6 +1567,125 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].uid, 10);
         assert_eq!(out[0].raw, raw);
+    }
+
+    #[test]
+    fn draft_cleanup_reidentifies_after_uidvalidity_change_and_fetches_header_only() {
+        let header = "Message-ID: <draft.test@rustmail.local>\r\n\r\n";
+        let server = format!(
+            "* OK ready\r\n* OK [UIDVALIDITY 2] new generation\r\na1 OK selected\r\n\
+             * SEARCH 7\r\na2 OK searched\r\n\
+             * 1 FETCH (UID 7 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{}\
+             )\r\na3 OK fetched\r\n\
+             * CAPABILITY IMAP4rev1 UIDPLUS\r\na4 OK capability\r\n\
+             a5 OK stored\r\na6 OK expunged\r\n",
+            header.len(),
+            header
+        );
+        let (mut session, written) = session_with(&server);
+        session.read_greeting().unwrap();
+        assert!(session
+            .delete_draft_copy(
+                "Drafts",
+                "<draft.test@rustmail.local>",
+                Some(7),
+                Some(1),
+                true
+            )
+            .unwrap());
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(commands.contains("UID FETCH 7 (UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"));
+        assert!(commands.contains("UID STORE 7 +FLAGS.SILENT"));
+        assert!(!commands.contains("BODY.PEEK[]"));
+    }
+
+    #[test]
+    fn draft_recovery_requires_exact_operation_and_content_marker() {
+        let header = "Message-ID: <draft.test@rustmail.local>\r\nX-RustMail-Draft-Operation: operation-1\r\nX-RustMail-Draft-Content-SHA256: digest-1\r\n\r\n";
+        let server = format!(
+            "* OK ready\r\n* OK [UIDVALIDITY 9] current\r\na1 OK selected\r\n\
+             * SEARCH 7\r\na2 OK searched\r\n\
+             * 1 FETCH (UID 7 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID X-RUSTMAIL-DRAFT-OPERATION X-RUSTMAIL-DRAFT-CONTENT-SHA256)] {{{}}}\r\n{}\
+             )\r\na3 OK fetched\r\n",
+            header.len(), header
+        );
+        let (mut session, written) = session_with(&server);
+        session.read_greeting().unwrap();
+        assert_eq!(
+            session
+                .locate_draft_copy_verified(
+                    "Drafts",
+                    "<draft.test@rustmail.local>",
+                    ("operation-1", "digest-1")
+                )
+                .unwrap(),
+            Some((9, 7))
+        );
+        assert!(!String::from_utf8(written.lock().unwrap().clone())
+            .unwrap()
+            .contains("UID STORE"));
+
+        let (mut mismatched, written) = session_with(&server);
+        mismatched.read_greeting().unwrap();
+        assert!(mismatched
+            .locate_draft_copy_verified(
+                "Drafts",
+                "<draft.test@rustmail.local>",
+                ("operation-1", "different-digest")
+            )
+            .is_err());
+        assert!(!String::from_utf8(written.lock().unwrap().clone())
+            .unwrap()
+            .contains("UID STORE"));
+    }
+
+    #[test]
+    fn draft_cleanup_rejects_search_hit_with_different_message_id() {
+        let header = "Message-ID: <other@rustmail.local>\r\n\r\n";
+        let server = format!(
+            "* OK ready\r\n* OK [UIDVALIDITY 1] current\r\na1 OK selected\r\n\
+             * SEARCH 7\r\na2 OK searched\r\n\
+             * 1 FETCH (UID 7 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{}\
+             )\r\na3 OK fetched\r\n",
+            header.len(),
+            header
+        );
+        let (mut session, written) = session_with(&server);
+        session.read_greeting().unwrap();
+        assert!(session
+            .delete_draft_copy(
+                "Drafts",
+                "<draft.test@rustmail.local>",
+                Some(7),
+                Some(1),
+                true
+            )
+            .is_err());
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(!commands.contains("UID STORE"));
+    }
+
+    #[test]
+    fn draft_cleanup_rejects_multiple_search_hits_before_fetch_or_delete() {
+        let (mut session, written) = session_with(
+            "* OK ready\r\n* OK [UIDVALIDITY 1] current\r\na1 OK selected\r\n\
+             * SEARCH 7 8\r\na2 OK searched\r\n",
+        );
+        session.read_greeting().unwrap();
+        assert!(session
+            .delete_draft_copy("Drafts", "<draft.test@rustmail.local>", None, None, true)
+            .is_err());
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(!commands.contains("UID FETCH"));
+        assert!(!commands.contains("UID STORE"));
+    }
+
+    #[test]
+    fn список_uid_отклоняет_fetch_без_uid() {
+        let (mut session, _written) =
+            session_with("* OK ready\r\n* 1 FETCH (FLAGS ())\r\na1 OK UID FETCH completed\r\n");
+        session.read_greeting().unwrap();
+        assert!(session.uid_fetch_flags().is_err());
     }
 
     #[test]

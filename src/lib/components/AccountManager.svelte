@@ -1,10 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
   import {
     addImapAccount,
+    cancelGoogleLogin,
     deleteAccount,
+    getGoogleOAuthConfig,
     listAccounts,
+    startGoogleLogin,
+    startGoogleGmailConsent,
+    startGoogleGmailWriteConsent,
+    syncGmailAccount,
+    refreshGmailLabels,
     listBlockedSenders,
     refreshAccountMailboxes,
     sendTestNotification,
@@ -23,11 +31,24 @@
   } from "../testNotification";
   import { folderLabel } from "../folderTree";
   import { formatFullDate } from "../format";
+  import {
+    applyGoogleLoginCancelError,
+    applyGoogleLoginCancelResult,
+    applyGoogleLoginEvent,
+    applyGoogleLoginStarted,
+    applyGoogleLoginStartError,
+    beginGoogleLoginStart,
+    canStartGoogleLogin,
+    initialGoogleLoginState,
+    parseGoogleLoginFinished,
+    type GoogleLoginState,
+  } from "../googleLogin";
   import type {
     AccountAddInput,
     AccountView,
     AppSettings,
     BlockedSenderView,
+    GoogleOAuthConfig,
     ImapSecurity,
     SmtpSettingsInput,
     VerifiedMailbox,
@@ -87,9 +108,60 @@
   let verifying = $state(false);
   let saving = $state(false);
   let busyAccountId = $state<string | null>(null);
+  let gmailBusyAccountId = $state<string | null>(null);
+  let gmailScopeAccountId = $state<string | null>(null);
+  let gmailFeedback = $state<{ kind: "ok" | "error"; text: string } | null>(null);
   let confirmDeleteId = $state<string | null>(null);
   let verified = $state<VerifiedMailbox[] | null>(null);
   let feedback = $state<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  let googleConfig = $state<GoogleOAuthConfig | null>(null);
+  let googleConfigError = $state<string | null>(null);
+  let googleLogin = $state<GoogleLoginState>(initialGoogleLoginState());
+  let googleCancelling = $state(false);
+
+  async function loadGoogleConfig() {
+    googleConfigError = null;
+    try {
+      googleConfig = await getGoogleOAuthConfig();
+    } catch (error) {
+      googleConfigError = t("accounts.googleLoadError", { error: errorText(error) });
+    }
+  }
+
+  async function onStartGoogleLogin() {
+    if (!canStartGoogleLogin(googleLogin, false)) return;
+    googleLogin = beginGoogleLoginStart();
+    try {
+      const started = await startGoogleLogin();
+      googleLogin = applyGoogleLoginStarted(googleLogin, started, t("common.unknownError"));
+    } catch (error) {
+      googleLogin = applyGoogleLoginStartError(
+        googleLogin,
+        errorText(error),
+        t("common.unknownError"),
+      );
+    }
+  }
+
+  async function onCancelGoogleLogin() {
+    if (googleLogin.status !== "waiting" || googleCancelling) return;
+    const attemptId = googleLogin.attemptId;
+    googleCancelling = true;
+    try {
+      const cancelled = await cancelGoogleLogin(attemptId);
+      googleLogin = applyGoogleLoginCancelResult(googleLogin, attemptId, cancelled);
+    } catch (error) {
+      googleLogin = applyGoogleLoginCancelError(
+        googleLogin,
+        attemptId,
+        errorText(error),
+        t("common.unknownError"),
+      );
+    } finally {
+      googleCancelling = false;
+    }
+  }
 
   let smtpEditingId = $state<string | null>(null);
   let smtpForm = $state<SmtpSettingsInput>({
@@ -272,6 +344,110 @@
     }
   }
 
+  function errorCode(error: unknown): string | null {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof (error as { code: unknown }).code === "string"
+    ) {
+      return (error as { code: string }).code;
+    }
+    return null;
+  }
+
+  async function onSyncGmail(account: AccountView) {
+    gmailBusyAccountId = account.id;
+    gmailFeedback = null;
+    gmailScopeAccountId = null;
+    try {
+      const summary = await syncGmailAccount(account.id);
+      gmailFeedback = {
+        kind: "ok",
+        text:
+          summary.mode === "history"
+            ? t("accounts.gmailSyncedHistory", {
+                email: account.email,
+                added: summary.added,
+                updated: summary.updated,
+              })
+            : t("accounts.gmailSyncedFull", {
+                email: account.email,
+                added: summary.added,
+              }),
+      };
+    } catch (error) {
+      if (errorCode(error) === "oauth_gmail_scope_required") {
+        gmailScopeAccountId = account.id;
+        gmailFeedback = { kind: "error", text: t("accounts.gmailScopeRequired") };
+      } else {
+        gmailFeedback = {
+          kind: "error",
+          text: t("accounts.gmailSyncError", { error: errorText(error) }),
+        };
+      }
+    } finally {
+      gmailBusyAccountId = null;
+    }
+  }
+
+  async function onRefreshGmailLabels(account: AccountView) {
+    gmailBusyAccountId = account.id;
+    gmailFeedback = null;
+    gmailScopeAccountId = null;
+    try {
+      const labels = await refreshGmailLabels(account.id);
+      await load();
+      gmailFeedback = {
+        kind: "ok",
+        text: t("accounts.gmailLabelsRefreshed", {
+          email: account.email,
+          count: labels.length,
+        }),
+      };
+    } catch (error) {
+      if (errorCode(error) === "oauth_gmail_scope_required") {
+        gmailScopeAccountId = account.id;
+        gmailFeedback = { kind: "error", text: t("accounts.gmailScopeRequired") };
+      } else {
+        gmailFeedback = {
+          kind: "error",
+          text: t("accounts.gmailSyncError", { error: errorText(error) }),
+        };
+      }
+    } finally {
+      gmailBusyAccountId = null;
+    }
+  }
+
+  async function onGrantGmail(account: AccountView) {
+    if (!canStartGoogleLogin(googleLogin, false)) return;
+    gmailFeedback = null;
+    googleLogin = beginGoogleLoginStart();
+    try {
+      const started = await startGoogleGmailConsent(account.id);
+      googleLogin = applyGoogleLoginStarted(googleLogin, started, t("common.unknownError"));
+    } catch (error) {
+      googleLogin = applyGoogleLoginStartError(
+        googleLogin,
+        errorText(error),
+        t("common.unknownError"),
+      );
+    }
+  }
+
+  async function onEnableGmailWrite(account: AccountView) {
+    if (!canStartGoogleLogin(googleLogin, false)) return;
+    gmailFeedback = null;
+    googleLogin = beginGoogleLoginStart();
+    try {
+      const started = await startGoogleGmailWriteConsent(account.id);
+      googleLogin = applyGoogleLoginStarted(googleLogin, started, t("common.unknownError"));
+    } catch (error) {
+      googleLogin = applyGoogleLoginStartError(googleLogin, errorText(error), t("common.unknownError"));
+    }
+  }
+
   async function onDelete(id: string) {
     busyAccountId = id;
     feedback = null;
@@ -370,6 +546,34 @@
   onMount(() => {
     closeButton?.focus();
     void load();
+    void loadGoogleConfig();
+    let unlisten: UnlistenFn | null = null;
+    let disposed = false;
+    void listen<unknown>("google-login-finished", (event) => {
+      const parsed = parseGoogleLoginFinished(event.payload);
+      if (!parsed) return;
+      const next = applyGoogleLoginEvent(
+        googleLogin,
+        parsed,
+        t("common.unknownError"),
+      );
+      if (next === googleLogin) return;
+      googleLogin = next;
+      if (next.status === "connected") {
+        gmailScopeAccountId = null;
+        void load();
+      }
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      if (googleLogin.status === "waiting") {
+        void cancelGoogleLogin(googleLogin.attemptId);
+      }
+    };
   });
 </script>
 
@@ -513,6 +717,65 @@
 
     <div class="body">
       <section class="list" aria-label={t("accounts.listAria")}>
+        <div class="list-head">
+          <h3>{t("accounts.listTitle")}</h3>
+          <button
+            type="button"
+            class="small primary"
+            disabled={!googleConfig?.configured || !canStartGoogleLogin(googleLogin, false)}
+            title={googleConfig?.configured
+              ? t("accounts.googleAddHint")
+              : t("accounts.googleNotConfigured")}
+            onclick={() => void onStartGoogleLogin()}
+          >
+            {t("accounts.googleAdd")}
+          </button>
+        </div>
+        {#if googleConfigError && !googleConfig}
+          <p class="google-status err" role="alert">{googleConfigError}</p>
+        {:else if !googleConfig}
+          <p class="google-status" role="status">{t("accounts.googleLoading")}</p>
+        {:else}
+          {#if !googleConfig.configured}
+            <p class="google-status err" role="alert">{t("accounts.googleNotConfigured")}</p>
+          {/if}
+          {#if googleLogin.status === "starting"}
+            <p class="google-status" role="status">{t("accounts.googleStarting")}</p>
+          {/if}
+          {#if googleLogin.status === "waiting"}
+            <div class="google-waiting">
+              <p class="google-status" role="status">{t("accounts.googleWaiting")}</p>
+              <button
+                type="button"
+                class="small danger"
+                disabled={googleCancelling}
+                onclick={() => void onCancelGoogleLogin()}
+              >
+                {googleCancelling
+                  ? t("accounts.googleCancelling")
+                  : t("accounts.googleCancel")}
+              </button>
+            </div>
+          {:else if googleLogin.status === "connected"}
+            <p class="google-status ok" role="status">
+              {t("accounts.googleConnected", { email: googleLogin.email })}
+            </p>
+          {:else if googleLogin.status === "cancelled"}
+            <p class="google-status" role="status">{t("accounts.googleCancelled")}</p>
+          {:else if googleLogin.status === "error"}
+            <p class="google-status err" role="alert">
+              {t("accounts.googleError", { error: googleLogin.message })}
+            </p>
+          {/if}
+        {/if}
+        {#if gmailFeedback}
+          <p
+            class:err={gmailFeedback.kind === "error"}
+            role={gmailFeedback.kind === "error" ? "alert" : "status"}
+          >
+            {gmailFeedback.text}
+          </p>
+        {/if}
         {#if loading}
           <p class="muted" role="status">{t("accounts.loading")}</p>
         {:else if loadError}
@@ -529,26 +792,70 @@
                 <div class="account-id">
                   <span class="account-name">{account.displayName ?? account.email}</span>
                   <span class="account-email">
-                    {account.imapHost}:{account.imapPort}
-                    ({account.imapSecurity === "tls" ? "TLS" : "STARTTLS"})
+                    {#if account.authKind === "oauth2"}
+                      {t("accounts.googleAccountLabel")}
+                    {:else}
+                      {account.imapHost}:{account.imapPort}
+                      ({account.imapSecurity === "tls" ? "TLS" : "STARTTLS"})
+                    {/if}
                   </span>
                 </div>
                 <div class="account-actions">
-                  <button
-                    class="small"
-                    aria-expanded={smtpEditingId === account.id}
-                    disabled={busyAccountId !== null}
-                    onclick={() => toggleSmtp(account)}
-                  >
-                    {t("accounts.smtpButton")}
-                  </button>
-                  <button
-                    class="small"
-                    disabled={busyAccountId !== null}
-                    onclick={() => onRefresh(account.id)}
-                  >
-                    {t("accounts.refreshFolders")}
-                  </button>
+                  {#if account.authKind !== "oauth2"}
+                    <button
+                      class="small"
+                      aria-expanded={smtpEditingId === account.id}
+                      disabled={busyAccountId !== null}
+                      onclick={() => toggleSmtp(account)}
+                    >
+                      {t("accounts.smtpButton")}
+                    </button>
+                    <button
+                      class="small"
+                      disabled={busyAccountId !== null}
+                      onclick={() => onRefresh(account.id)}
+                    >
+                      {t("accounts.refreshFolders")}
+                    </button>
+                  {:else}
+                    {@const gmailReadPending =
+                      account.backend === "gmail_rest" &&
+                      (account.gmailPermission === "unknown" || gmailScopeAccountId === account.id)}
+                    <button
+                      class="small"
+                      disabled={gmailBusyAccountId !== null ||
+                        googleLogin.status === "waiting" ||
+                        gmailReadPending}
+                      onclick={() => void onSyncGmail(account)}
+                    >
+                      {gmailBusyAccountId === account.id
+                        ? t("accounts.gmailSyncing")
+                        : t("accounts.gmailSync")}
+                    </button>
+                    <button
+                      class="small"
+                      disabled={gmailBusyAccountId !== null ||
+                        googleLogin.status === "waiting" ||
+                        gmailReadPending}
+                      onclick={() => void onRefreshGmailLabels(account)}
+                    >
+                      {t("accounts.gmailRefreshLabels")}
+                    </button>
+                    {#if account.backend === "gmail_rest"}
+                      {#if account.gmailPermission === "read_write"}
+                        <span class="account-email">{t("accounts.gmailWriteConfirmed")}</span>
+                      {:else if account.gmailPermission === "read_only"}
+                        <button
+                          class="small"
+                          disabled={gmailBusyAccountId !== null || googleLogin.status === "waiting" || googleLogin.status === "starting"}
+                          title="Google попросит разрешить изменение почты. Существующий аккаунт и письма сохранятся."
+                          onclick={() => void onEnableGmailWrite(account)}
+                        >
+                          {t("accounts.gmailWriteGrant")}
+                        </button>
+                      {/if}
+                    {/if}
+                  {/if}
                   <button
                     class="small danger"
                     disabled={busyAccountId !== null}
@@ -559,18 +866,34 @@
                 </div>
               </header>
 
-              <p class="smtp-status" class:missing={!account.smtp}>
-                {#if account.smtp}
-                  {t("accounts.smtpConfigured", {
-                    host: account.smtp.host,
-                    port: account.smtp.port,
-                    security: account.smtp.security === "tls" ? "TLS" : "STARTTLS",
-                    username: account.smtp.username,
-                  })}
-                {:else}
-                  {t("accounts.smtpNotConfigured")}
-                {/if}
-              </p>
+              {#if account.authKind === "oauth2" && (account.gmailPermission === "unknown" || gmailScopeAccountId === account.id)}
+                <div class="gmail-consent">
+                  <p class="smtp-status missing">{t("accounts.gmailScopeRequired")}</p>
+                  <button
+                    type="button"
+                    class="small"
+                    disabled={googleLogin.status === "waiting"}
+                    onclick={() => void onGrantGmail(account)}
+                  >
+                    {t("accounts.gmailGrant")}
+                  </button>
+                </div>
+              {/if}
+
+              {#if account.authKind !== "oauth2"}
+                <p class="smtp-status" class:missing={!account.smtp}>
+                  {#if account.smtp}
+                    {t("accounts.smtpConfigured", {
+                      host: account.smtp.host,
+                      port: account.smtp.port,
+                      security: account.smtp.security === "tls" ? "TLS" : "STARTTLS",
+                      username: account.smtp.username,
+                    })}
+                  {:else}
+                    {t("accounts.smtpNotConfigured")}
+                  {/if}
+                </p>
+              {/if}
 
               {#if smtpEditingId === account.id}
                 <form
@@ -978,6 +1301,26 @@
     border-bottom: 1px solid var(--border);
   }
 
+  .list-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .list-head h3 {
+    margin: 0;
+    font-size: 14px;
+  }
+
+  .list-head .small {
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+  }
+
   .feedback.ok {
     color: var(--text);
     background: var(--accent-soft);
@@ -985,6 +1328,31 @@
 
   .feedback.err {
     color: var(--danger);
+  }
+
+  .google-status {
+    margin: 0 0 8px;
+    font-size: 13px;
+  }
+
+  .google-status.ok {
+    color: var(--accent, #6ea8fe);
+  }
+
+  .google-status.err {
+    color: var(--danger);
+  }
+
+  .google-waiting {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .google-waiting .google-status {
+    margin-bottom: 0;
   }
 
   .privacy {
@@ -1202,8 +1570,19 @@
   .body {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
     gap: 0;
+    min-width: 0;
     min-height: 0;
+  }
+
+  .list,
+  .add {
+    min-width: 0;
+    min-height: 0;
+    max-height: min(62vh, 720px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .list {
@@ -1233,6 +1612,7 @@
   }
 
   .account {
+    min-width: 0;
     padding: 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -1271,8 +1651,17 @@
 
   .account-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
-    flex: none;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .account-actions .small {
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+    overflow-wrap: anywhere;
   }
 
   .small {
@@ -1642,7 +2031,13 @@
 
   @media (max-width: 720px) {
     .body {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .list,
+    .add {
+      max-height: none;
+      overflow-y: visible;
     }
 
     .list {

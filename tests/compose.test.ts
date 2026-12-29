@@ -141,6 +141,10 @@ test("конвертация текста в HTML сохраняет абзац�
     "<p>Первый абзац<br>вторая строка</p><p>Второй абзац</p>",
   );
   assert.equal(textToHtmlParagraphs("   "), "");
+  assert.equal(
+    textToHtmlParagraphs('Текст <script>alert("x")</script> & >\nстрока "тест"'),
+    "<p>Текст &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &gt;<br>строка &quot;тест&quot;</p>",
+  );
 });
 
 test("конвертация HTML в текст не теряет содержимое", () => {
@@ -199,10 +203,10 @@ test("режимы тела не смешиваются: HTML хранится �
     content: "Обычный текст",
   });
   draft.bodyFormat = "text/html";
-  draft.bodyHtml = "<p><b>Формат</b></p>";
+  draft.bodyHtml = "<h1>Заголовок</h1><h3>Подзаголовок</h3><p><b>Формат</b> &amp; текст</p>";
   assert.deepEqual(toOutgoingMessage(draft, null).body, {
     format: "text/html",
-    content: "<p><b>Формат</b></p>",
+    content: "<h1>Заголовок</h1><h3>Подзаголовок</h3><p><b>Формат</b> &amp; текст</p>",
   });
   // Возврат в plain text не трогает ни одно из представлений.
   draft.bodyFormat = "text/plain";
@@ -210,7 +214,7 @@ test("режимы тела не смешиваются: HTML хранится �
     format: "text/plain",
     content: "Обычный текст",
   });
-  assert.equal(draft.bodyHtml, "<p><b>Формат</b></p>");
+  assert.equal(draft.bodyHtml, "<h1>Заголовок</h1><h3>Подзаголовок</h3><p><b>Формат</b> &amp; текст</p>");
 });
 
 /* ---------- Состояние кнопок форматирования (src/lib/richEditor.ts) ---------- */

@@ -19,7 +19,13 @@ export interface UnarchiveActionState {
 }
 
 /** Операции панели действий открытого письма. */
-export type ViewerActionKind = "archive" | "unarchive" | "trash";
+export type ViewerActionKind =
+  | "archive"
+  | "unarchive"
+  | "trash"
+  | "unread"
+  | "spam"
+  | "restore";
 
 /**
  * Занята ли конкретная кнопка панели письма. Состояние выполнения получает

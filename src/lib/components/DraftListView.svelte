@@ -10,6 +10,10 @@
     deletingId = null,
     onopen,
     ondelete,
+    onresolve,
+    onrecover,
+    onresolveappend,
+    onresolvedelete,
   }: {
     drafts: DraftView[];
     loading?: boolean;
@@ -17,6 +21,10 @@
     deletingId?: string | null;
     onopen: (draftId: string) => void;
     ondelete: (draftId: string) => void;
+    onresolve: (draftId: string, confirmedSent: boolean) => void;
+    onrecover: (draftId: string) => void;
+    onresolveappend: (draftId: string) => void;
+    onresolvedelete: (draftId: string) => void;
   } = $props();
 
   function recipientLine(draft: DraftView): string {
@@ -61,6 +69,7 @@
             type="button"
             class="draft-open"
             aria-label={t("drafts.openAria", { subject: subjectLine(draft) })}
+            disabled={draft.sendState !== "active"}
             onclick={() => onopen(draft.id)}
           >
             <span class="draft-row">
@@ -72,15 +81,37 @@
             {#if !draft.syncedToServer}
               <span class="draft-sync">{t("drafts.localOnly")}</span>
             {/if}
+            {#if draft.sendState !== "active"}
+              <span class="draft-sync" role="status">
+                {draft.sendState === "sent_pending_cleanup"
+                  ? t("drafts.cleanupPending")
+                  : draft.sendState === "syncing"
+                    ? t("drafts.syncInterrupted")
+                    : draft.sendState === "deleting"
+                      ? t("drafts.cleanupInterrupted")
+                    : t("drafts.deliveryUncertain")}
+              </span>
+            {/if}
           </button>
+          {#if draft.sendState === "sending" || draft.sendState === "indeterminate"}
+            <button type="button" class="draft-delete" disabled={deletingId !== null} onclick={() => onresolve(draft.id, true)}>{t("drafts.confirmSent")}</button>
+            <button type="button" class="draft-delete" disabled={deletingId !== null} onclick={() => onresolve(draft.id, false)}>{t("drafts.confirmNotSent")}</button>
+          {/if}
+          {#if draft.sendState === "syncing" && draft.recoveryRequired}
+            <button type="button" class="draft-delete" disabled={deletingId !== null} onclick={() => onrecover(draft.id)}>{t("drafts.verifyServerCopy")}</button>
+            <button type="button" class="draft-delete" disabled={deletingId !== null} onclick={() => onresolveappend(draft.id)}>{t("drafts.confirmNoServerCopy")}</button>
+          {/if}
+          {#if draft.sendState === "deleting"}
+            <button type="button" class="draft-delete" disabled={deletingId !== null} onclick={() => onresolvedelete(draft.id)}>{t("drafts.confirmServerCopyGone")}</button>
+          {/if}
           <button
             type="button"
             class="draft-delete"
             aria-label={t("drafts.deleteAria", { subject: subjectLine(draft) })}
-            disabled={deletingId !== null}
+            disabled={deletingId !== null || draft.sendState === "sending" || draft.sendState === "indeterminate" || draft.sendState === "syncing"}
             onclick={() => ondelete(draft.id)}
           >
-            {deletingId === draft.id ? t("drafts.deleting") : t("drafts.delete")}
+            {deletingId === draft.id ? t("drafts.deleting") : draft.sendState === "sent_pending_cleanup" || draft.sendState === "deleting" ? t("drafts.retryCleanup") : t("drafts.delete")}
           </button>
         </li>
       {/each}

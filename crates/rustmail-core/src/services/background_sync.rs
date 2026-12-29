@@ -19,8 +19,10 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::adapters::sqlite::AccountRepo;
+use crate::domain::account::GmailPermission;
 use crate::error::{CoreError, CoreResult};
 use crate::services::sync::{AccountSyncSummary, SyncService};
+use crate::services::sync_backend::{backend_for, SyncBackend};
 use crate::services::sync_coordinator::{SyncCoordinator, SyncSource};
 
 /// Интервал по умолчанию для аккаунта без индивидуальной настройки.
@@ -86,18 +88,25 @@ pub trait SyncAccountDirectory: Send + Sync {
 impl SyncAccountDirectory for AccountRepo {
     async fn syncable_accounts(&self) -> CoreResult<Vec<SyncAccount>> {
         let records = self.list().await?;
-        Ok(records
-            .into_iter()
-            .filter(|record| record.is_enabled)
-            .map(|record| SyncAccount {
+        let mut accounts = Vec::new();
+        for record in records.into_iter().filter(|record| record.is_enabled) {
+            // Gmail-аккаунт без подтверждённого gmail.readonly не синхронизируем:
+            // OIDC-only токен Gmail API отклоняет с 403 insufficient_scope.
+            if matches!(backend_for(&record), Ok(SyncBackend::GmailRest))
+                && self.gmail_permission(&record.id).await? == GmailPermission::Unknown
+            {
+                continue;
+            }
+            accounts.push(SyncAccount {
                 id: record.id,
                 interval: if record.sync_interval_s > 0 {
                     Some(Duration::from_secs(record.sync_interval_s as u64))
                 } else {
                     None
                 },
-            })
-            .collect())
+            });
+        }
+        Ok(accounts)
     }
 }
 
@@ -413,6 +422,11 @@ impl BackgroundSyncManager {
             account = %anonymize_account(account_id),
             duration_ms = elapsed.as_millis() as u64,
             error_kind = error_kind(err),
+            error_code = match err {
+                CoreError::OAuth(oauth) => oauth.code(),
+                CoreError::GmailApi(gmail) => gmail.code(),
+                _ => error_kind(err),
+            },
             retryable,
             retry_in_ms = delay.as_millis() as u64,
             result = "error",
@@ -520,7 +534,10 @@ pub(crate) fn is_retryable(err: &CoreError) -> bool {
             | CoreError::Database(_)
             | CoreError::Storage(_)
             | CoreError::BlobCorrupted(_)
+            | CoreError::BlobUnavailable(_)
             | CoreError::Integrity(_)
+            | CoreError::GmailApi(crate::error::GmailFailure::RateLimit)
+            | CoreError::GmailApi(crate::error::GmailFailure::Unavailable)
     )
 }
 
@@ -532,6 +549,7 @@ pub(crate) fn error_kind(err: &CoreError) -> &'static str {
         CoreError::Storage(_) => "storage",
         CoreError::InvalidSha256(_) => "invalid_sha256",
         CoreError::BlobCorrupted(_) => "blob_corrupted",
+        CoreError::BlobUnavailable(_) => "blob_unavailable",
         CoreError::Integrity(_) => "integrity",
         CoreError::Invalid(_) => "invalid",
         CoreError::Unsupported(_) => "unsupported",
@@ -541,6 +559,8 @@ pub(crate) fn error_kind(err: &CoreError) -> &'static str {
         CoreError::Tls(_) => "tls",
         CoreError::Authentication(_) => "authentication",
         CoreError::Protocol(_) => "protocol",
+        CoreError::OAuth(_) => "oauth",
+        CoreError::GmailApi(_) => "gmail_api",
     }
 }
 

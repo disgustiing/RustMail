@@ -18,6 +18,9 @@ import type {
   BulkResult,
   DemoSnapshot,
   FolderCountView,
+  GmailSyncSummary,
+  GoogleLoginStarted,
+  GoogleOAuthConfig,
   LinkSpikeFixture,
   MessageBodyView,
   MessagePage,
@@ -155,6 +158,40 @@ export function deleteAccount(id: string): Promise<void> {
   return invoke<void>("delete_account", { id });
 }
 
+/** Настроен ли Google OAuth в этой сборке (credentials задаются при сборке). */
+export function getGoogleOAuthConfig(): Promise<GoogleOAuthConfig> {
+  return invoke<GoogleOAuthConfig>("get_google_oauth_config");
+}
+
+/** Открывает системный браузер для входа Google и возвращает номер попытки. */
+export function startGoogleLogin(): Promise<GoogleLoginStarted> {
+  return invoke<GoogleLoginStarted>("start_google_login");
+}
+
+/** Инкрементальное согласие Gmail для существующего Google-аккаунта. */
+export function startGoogleGmailConsent(accountId: string): Promise<GoogleLoginStarted> {
+  return invoke<GoogleLoginStarted>("start_google_gmail_consent", { accountId });
+}
+
+export function startGoogleGmailWriteConsent(accountId: string): Promise<GoogleLoginStarted> {
+  return invoke<GoogleLoginStarted>("start_google_gmail_write_consent", { accountId });
+}
+
+/** Синхронизирует Gmail-аккаунт через Gmail REST API (история или полная). */
+export function syncGmailAccount(accountId: string): Promise<GmailSyncSummary> {
+  return invoke<GmailSyncSummary>("sync_gmail_account", { accountId });
+}
+
+/** Обновляет список меток Gmail в локальных папках аккаунта. */
+export function refreshGmailLabels(accountId: string): Promise<VerifiedMailbox[]> {
+  return invoke<VerifiedMailbox[]>("refresh_gmail_labels", { accountId });
+}
+
+/** Отменяет только указанную попытку входа; чужие номера игнорируются. */
+export function cancelGoogleLogin(attemptId: number): Promise<boolean> {
+  return invoke<boolean>("cancel_google_login", { attemptId });
+}
+
 /** Страница локально сохранённых писем папки (сортировка и курсор — в SQLite). */
 export function listMessages(
   mailboxId: number,
@@ -179,7 +216,7 @@ export function countMessages(mailboxId: number): Promise<FolderCountView> {
   return invoke<FolderCountView>("count_messages", { mailboxId });
 }
 
-/** Получает новые письма папки через IMAP FETCH и сохраняет в SQLite/BlobStore. */
+/** Обновляет папку через backend аккаунта (Gmail REST или IMAP). */
 export function syncMailbox(
   accountId: string,
   mailboxId: number,
@@ -224,16 +261,29 @@ export function markMessagesSeen(
   return invoke<BulkResult>("mark_messages_seen", { mailboxId, messageIds });
 }
 
+/** Отмечает письмо непрочитанным (Gmail REST). */
+export function markMessageUnread(messageId: number): Promise<SeenResult> {
+  return invoke<SeenResult>("mark_message_unread", { messageId });
+}
+
+/** Массово отмечает выбранные письма непрочитанными (Gmail REST). */
+export function markMessagesUnread(
+  mailboxId: number,
+  messageIds: number[],
+): Promise<BulkResult> {
+  return invoke<BulkResult>("mark_messages_unread", { mailboxId, messageIds });
+}
+
 /** Отмечает все непрочитанные письма папки прочитанными. */
 export function markMailboxSeen(mailboxId: number): Promise<BulkResult> {
   return invoke<BulkResult>("mark_mailbox_seen", { mailboxId });
 }
 
-/** Перемещает выбранные письма в папку с ролью archive или trash. */
+/** Перемещает выбранные письма в папку с ролью archive, spam или trash. */
 export function moveMessages(
   mailboxId: number,
   messageIds: number[],
-  targetRole: "archive" | "trash" | "inbox",
+  targetRole: "archive" | "spam" | "trash" | "inbox",
 ): Promise<BulkResult> {
   return invoke<BulkResult>("move_messages", { mailboxId, messageIds, targetRole });
 }
@@ -241,7 +291,7 @@ export function moveMessages(
 /** Перемещает все письма папки (серверная выборка, без лимита списка). */
 export function moveMailboxMessages(
   mailboxId: number,
-  targetRole: "archive" | "trash" | "inbox",
+  targetRole: "archive" | "spam" | "trash" | "inbox",
 ): Promise<BulkResult> {
   return invoke<BulkResult>("move_mailbox_messages", { mailboxId, targetRole });
 }
@@ -308,18 +358,35 @@ export function getDraft(draftId: string): Promise<DraftView> {
   return invoke<DraftView>("get_draft", { draftId });
 }
 
+export function resolveDraftSend(draftId: string, confirmedSent: boolean): Promise<void> {
+  return invoke<void>("resolve_draft_send", { draftId, confirmedSent });
+}
+
 /** Локальное создание/обновление черновика; возвращает запись с ID. */
 export function saveDraft(
   accountId: string,
   draftId: string | null,
   content: DraftContentInput,
+  expectedRevision: number | null = null,
 ): Promise<DraftView> {
-  return invoke<DraftView>("save_draft", { accountId, draftId, content });
+  return invoke<DraftView>("save_draft", { accountId, draftId, content, expectedRevision });
 }
 
 /** Выгружает черновик в серверную папку Drafts; локальная копия не трогается. */
 export function syncDraft(draftId: string): Promise<DraftSyncState> {
   return invoke<DraftSyncState>("sync_draft", { draftId });
+}
+
+export function recoverDraftSync(draftId: string): Promise<DraftSyncState> {
+  return invoke<DraftSyncState>("recover_draft_sync", { draftId });
+}
+
+export function resolveDraftAppend(draftId: string): Promise<void> {
+  return invoke<void>("resolve_draft_append", { draftId });
+}
+
+export function resolveDraftDelete(draftId: string): Promise<void> {
+  return invoke<void>("resolve_draft_delete", { draftId });
 }
 
 /** Удаляет черновик локально (серверная копия — best-effort). */

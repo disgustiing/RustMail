@@ -177,7 +177,13 @@ impl IdleAccountSource for SqliteIdleAccountSource {
         let accounts = self.accounts.list().await?;
         Ok(accounts
             .into_iter()
-            .filter(|account| account.is_enabled)
+            .filter(|account| {
+                account.is_enabled
+                    && matches!(
+                        crate::services::sync_backend::backend_for(account),
+                        Ok(crate::services::sync_backend::SyncBackend::Imap)
+                    )
+            })
             .map(|account| account.id)
             .collect())
     }
@@ -205,8 +211,15 @@ impl IdleAccountSource for SqliteIdleAccountSource {
         let Some(mailbox) = self.mailboxes.find_by_role(account_id, "inbox").await? else {
             return Ok(None);
         };
-        let Some(password) = self.secrets.get(&account.secret_ref)? else {
-            return Ok(None);
+        let password = match account.auth_kind {
+            crate::domain::account::AuthKind::Password => {
+                match self.secrets.get(&account.secret_ref)? {
+                    Some(password) => password,
+                    None => return Ok(None),
+                }
+            }
+            // IDLE для OAuth 2.0 появится вместе с OAuth-потоком.
+            crate::domain::account::AuthKind::Oauth2 => return Ok(None),
         };
         Ok(Some(IdleTarget {
             endpoint: ImapEndpoint {

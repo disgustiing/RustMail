@@ -266,6 +266,10 @@ mod win {
 
 #[cfg(target_os = "windows")]
 fn show_toast(app_id: &str, event: &NewMailEvent) -> Result<(), String> {
+    if crate::setup::diagnostic_profile_enabled() {
+        // Иначе Windows перезапишет ярлык обычного RustMail в меню «Пуск».
+        return Ok(());
+    }
     win::show_toast(app_id, event)
 }
 
@@ -276,6 +280,9 @@ fn show_toast(_app_id: &str, _event: &NewMailEvent) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn show_toast_text(app_id: &str, title: &str, body: &str) -> Result<(), String> {
+    if crate::setup::diagnostic_profile_enabled() {
+        return Err("уведомления отключены в SMTP TEST PROFILE".into());
+    }
     win::show_toast_text(app_id, title, body)
 }
 

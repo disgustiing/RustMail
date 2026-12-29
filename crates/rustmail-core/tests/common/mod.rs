@@ -47,7 +47,7 @@ pub fn sample_account(id: &str) -> AccountRecord {
         email: format!("{id}@example.com"),
         display_name: Some("Тест".to_string()),
         kind: "imap".to_string(),
-        auth_kind: "password".to_string(),
+        auth_kind: rustmail_core::domain::account::AuthKind::Password,
         username: id.to_string(),
         secret_ref: format!("rustmail:{id}"),
         imap_host: Some("imap.example.com".to_string()),
@@ -67,6 +67,11 @@ pub fn sample_account(id: &str) -> AccountRecord {
         is_enabled: true,
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
+        oauth_provider: None,
+        oauth_subject: None,
+        oauth_secret_ref: None,
+        oauth_secret_version: None,
+        oauth_status: rustmail_core::domain::account::OAuthStatus::Active,
     }
 }
 

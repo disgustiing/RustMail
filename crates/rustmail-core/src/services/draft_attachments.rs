@@ -119,10 +119,10 @@ impl DraftAttachmentService {
             size,
             created_at: now_ts(),
         };
-        // Регистрируем метаданные блоба (идемпотентно, снимает метку сироты)
-        // и создаём строку вложения.
+        // Проверяем наличие файла и регистрируем блоб в той же транзакции, что
+        // снимает возможное намерение GC удалить этот SHA-256.
         self.blobs
-            .upsert(&attachment.blob_sha256, size, now_ts())
+            .register_published(&self.store, &attachment.blob_sha256, size, now_ts())
             .await?;
         let saved = self.drafts.insert_attachment(attachment).await?;
         Ok(saved)

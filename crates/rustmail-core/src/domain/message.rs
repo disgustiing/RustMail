@@ -15,8 +15,14 @@ pub struct MessageId(pub i64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemoteId {
-    Imap { uid_validity: u32, uid: u32 },
-    Gmail { id: String },
+    Imap {
+        mailbox_id: i64,
+        uid_validity: u32,
+        uid: u32,
+    },
+    Gmail {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,11 +107,15 @@ mod tests {
     #[test]
     fn remote_id_round_trip() {
         let id = RemoteId::Imap {
+            mailbox_id: 5,
             uid_validity: 42,
             uid: 7,
         };
         let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(json, r#"{"kind":"imap","uid_validity":42,"uid":7}"#);
+        assert_eq!(
+            json,
+            r#"{"kind":"imap","mailbox_id":5,"uid_validity":42,"uid":7}"#
+        );
         let back: RemoteId = serde_json::from_str(&json).unwrap();
         assert_eq!(back, id);
     }

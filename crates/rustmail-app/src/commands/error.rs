@@ -32,6 +32,10 @@ impl From<CoreError> for CommandError {
                 "storage_error",
                 "файл локального хранилища повреждён".to_string(),
             ),
+            CoreError::BlobUnavailable(_) => (
+                "storage_error",
+                "файл локального хранилища временно недоступен, повторите операцию".to_string(),
+            ),
             CoreError::Integrity(_) => (
                 "storage_error",
                 "нарушение целостности локальных данных".to_string(),
@@ -59,7 +63,23 @@ impl From<CoreError> for CommandError {
                 "protocol_error",
                 "почтовый сервер вернул неожиданный ответ".to_string(),
             ),
+            CoreError::OAuth(oauth) => (oauth.code(), oauth.to_string()),
+            CoreError::GmailApi(gmail) => (gmail.code(), gmail.to_string()),
         };
         Self::new(code, message)
+    }
+}
+
+#[cfg(test)]
+mod gmail_error_tests {
+    use super::*;
+    use rustmail_core::error::GmailFailure;
+
+    #[test]
+    fn disabled_gmail_api_has_safe_actionable_ipc_error() {
+        let error = CommandError::from(CoreError::GmailApi(GmailFailure::ApiDisabled));
+        assert_eq!(error.code, "gmail_api_disabled");
+        assert!(error.message.contains("Google Cloud"));
+        assert!(!error.message.contains("@"));
     }
 }

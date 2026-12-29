@@ -88,7 +88,7 @@ mod tests {
             email: "test@example.com".to_string(),
             display_name: None,
             kind: "imap".to_string(),
-            auth_kind: "password".to_string(),
+            auth_kind: rustmail_core::domain::account::AuthKind::Password,
             username: "test".to_string(),
             secret_ref: "rustmail:test".to_string(),
             imap_host: None,
@@ -108,6 +108,11 @@ mod tests {
             is_enabled: true,
             created_at: 1,
             updated_at: 1,
+            oauth_provider: None,
+            oauth_subject: None,
+            oauth_secret_ref: None,
+            oauth_secret_version: None,
+            oauth_status: rustmail_core::domain::account::OAuthStatus::Active,
         }
     }
 

@@ -1,4 +1,4 @@
-import { htmlHasContent, HTML_BODY_FORMAT, type OutgoingMessage } from "./compose";
+import { htmlHasContent, HTML_BODY_FORMAT, type OutgoingMessage } from "./compose.ts";
 import type { OutgoingInput } from "./types";
 
 /** Преобразует проверенную модель письма во вход IPC `send_message`. */
@@ -16,6 +16,8 @@ export function toOutgoingInput(message: OutgoingMessage, accountId: string): Ou
     html: isHtml ? message.body.content : null,
     inReplyTo: message.inReplyTo,
     references: message.references,
+    replyToMessageId: message.replyToMessageId ?? null,
+    forwardMessageId: message.forwardMessageId ?? null,
   };
 }
 
@@ -25,7 +27,30 @@ export function hasBodyContent(message: OutgoingMessage): boolean {
   return message.body.content.trim() !== "";
 }
 
-/** Можно ли отправлять письмо из этого аккаунта (SMTP сохранён). */
-export function accountCanSend(account: { smtp: unknown } | null): boolean {
-  return account !== null && account.smtp !== null && account.smtp !== undefined;
+/** Gmail-аккаунт с подтверждённым gmail.modify (отправка и черновики). */
+export function gmailCanWrite(account: {
+  backend?: string;
+  gmailPermission?: string;
+} | null): boolean {
+  return (
+    account !== null &&
+    account.backend === "gmail_rest" &&
+    account.gmailPermission === "read_write"
+  );
+}
+
+/** Можно ли отправлять письмо: SMTP сохранён или Gmail write подтверждён. */
+export function accountCanSend(account: {
+  smtp: unknown;
+  backend?: string;
+  gmailPermission?: string;
+} | null): boolean {
+  if (account === null) return false;
+  if (account.smtp !== null && account.smtp !== undefined) return true;
+  return gmailCanWrite(account);
+}
+
+/** Неопределённый результат требует отдельного осознанного действия перед новой попыткой. */
+export function canAttemptSend(kind: "idle" | "sending" | "sent" | "indeterminate" | "error"): boolean {
+  return kind === "idle" || kind === "error";
 }

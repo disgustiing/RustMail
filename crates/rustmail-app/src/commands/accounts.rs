@@ -85,10 +85,22 @@ pub async fn refresh_account_mailboxes(
     id: String,
     state: State<'_, StorageState>,
 ) -> Result<AccountView, CommandError> {
-    service(&state)
-        .refresh_mailboxes(&id)
-        .await
-        .map_err(Into::into)
+    match state.sync_router.backend(&id).await? {
+        rustmail_core::services::sync_backend::SyncBackend::Imap => service(&state)
+            .refresh_mailboxes(&id)
+            .await
+            .map_err(Into::into),
+        rustmail_core::services::sync_backend::SyncBackend::GmailRest => {
+            let _guard = super::messages::acquire_sync_lock(&state)?;
+            state.sync_router.refresh_labels(&id).await?;
+            service(&state)
+                .list_accounts()
+                .await?
+                .into_iter()
+                .find(|account| account.id == id)
+                .ok_or_else(|| CommandError::new("not_found", "аккаунт не найден"))
+        }
+    }
 }
 
 #[tauri::command]

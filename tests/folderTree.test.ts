@@ -26,6 +26,19 @@ function mb(
   };
 }
 
+test("категории Gmail образуют отдельные представления с теми же ID писем", () => {
+  const inbox = mb(1, "INBOX", "inbox", null);
+  const promotions = mb(2, "CATEGORY_PROMOTIONS", "custom", null);
+  promotions.unreadCount = 3;
+  const social = mb(3, "CATEGORY_SOCIAL", "custom", null);
+  const tree = buildFolderTree([inbox, promotions, social]);
+  assert.equal(tree.length, 2);
+  assert.equal(tree[1].label, "Категории Gmail");
+  assert.deepEqual(tree[1].children.map((node) => node.label), ["Промоакции", "Соцсети"]);
+  assert.equal(tree[1].children[0].mailbox?.id, 2);
+  assert.equal(tree[1].children[0].mailbox?.unreadCount, 3);
+});
+
 test("delimiter из LIST строит вложенные папки без фиктивных уровней", () => {
   const tree = buildFolderTree([
     mb(1, "INBOX", "inbox", "/"),

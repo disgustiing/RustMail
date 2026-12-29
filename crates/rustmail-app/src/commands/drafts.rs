@@ -75,6 +75,9 @@ pub struct DraftView {
     pub references: Vec<String>,
     pub synced_to_server: bool,
     pub sync_error: Option<String>,
+    pub send_state: rustmail_core::domain::draft::DraftSendState,
+    pub content_revision: i64,
+    pub recovery_required: bool,
     pub updated_at: i64,
 }
 
@@ -92,8 +95,12 @@ impl From<rustmail_core::domain::draft::Draft> for DraftView {
             body_format: d.body_format,
             in_reply_to: d.in_reply_to,
             references: d.references,
-            synced_to_server: d.remote_uid.is_some() && d.sync_error.is_none(),
+            synced_to_server: (d.remote_uid.is_some() || d.remote_key.is_some())
+                && d.sync_error.is_none(),
             sync_error: d.sync_error,
+            send_state: d.send_state,
+            content_revision: d.content_revision,
+            recovery_required: d.recovery_required,
             updated_at: d.updated_at,
         }
     }
@@ -121,12 +128,44 @@ pub async fn save_draft(
     account_id: String,
     draft_id: Option<String>,
     content: DraftContentInput,
+    expected_revision: Option<i64>,
     state: State<'_, StorageState>,
 ) -> Result<DraftView, CommandError> {
+    if draft_id.is_some() && expected_revision.is_none() {
+        return Err(CommandError::new(
+            "invalid",
+            "версия черновика неизвестна; обновите его",
+        ));
+    }
     let saved = draft_service(&state)
-        .save(&account_id, draft_id.as_deref(), content.into())
+        .save_with_revision(
+            &account_id,
+            draft_id.as_deref(),
+            content.into(),
+            expected_revision,
+        )
         .await?;
     Ok(saved.into())
+}
+
+/// Gmail-черновик синхронизируется через Gmail REST, IMAP — через APPEND.
+async fn draft_is_gmail(state: &StorageState, draft_id: &str) -> Result<bool, CommandError> {
+    use rustmail_core::adapters::sqlite::DraftRepo as _;
+    let draft = state.pool.get(draft_id).await?.ok_or_else(|| {
+        CommandError::from(rustmail_core::error::CoreError::NotFound(
+            "черновик не найден".into(),
+        ))
+    })?;
+    let record = AccountRepo::new(state.pool.clone())
+        .get(&draft.account_id)
+        .await?
+        .ok_or_else(|| {
+            CommandError::from(rustmail_core::error::CoreError::NotFound(
+                "аккаунт не найден".into(),
+            ))
+        })?;
+    Ok(rustmail_core::services::sync_backend::backend_for(&record)?
+        == rustmail_core::services::sync_backend::SyncBackend::GmailRest)
 }
 
 #[tauri::command]
@@ -134,7 +173,58 @@ pub async fn sync_draft(
     draft_id: String,
     state: State<'_, StorageState>,
 ) -> Result<DraftSyncState, CommandError> {
+    if draft_is_gmail(&state, &draft_id).await? {
+        return Ok(state.gmail.sync_draft(&draft_id).await?);
+    }
     Ok(draft_service(&state).sync_to_server(&draft_id).await?)
+}
+
+#[tauri::command]
+pub async fn recover_draft_sync(
+    draft_id: String,
+    state: State<'_, StorageState>,
+) -> Result<DraftSyncState, CommandError> {
+    if draft_is_gmail(&state, &draft_id).await? {
+        return Err(CommandError::new(
+            "invalid",
+            "восстановление IMAP недоступно для Gmail",
+        ));
+    }
+    Ok(draft_service(&state).recover_sync(&draft_id).await?)
+}
+
+#[tauri::command]
+pub async fn resolve_draft_append(
+    draft_id: String,
+    state: State<'_, StorageState>,
+) -> Result<(), CommandError> {
+    if draft_is_gmail(&state, &draft_id).await? {
+        return Err(CommandError::new(
+            "invalid",
+            "это действие недоступно для Gmail",
+        ));
+    }
+    draft_service(&state)
+        .resolve_uncertain_append(&draft_id)
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn resolve_draft_delete(
+    draft_id: String,
+    state: State<'_, StorageState>,
+) -> Result<(), CommandError> {
+    if draft_is_gmail(&state, &draft_id).await? {
+        return Err(CommandError::new(
+            "invalid",
+            "это действие недоступно для Gmail",
+        ));
+    }
+    draft_service(&state)
+        .resolve_uncertain_delete(&draft_id)
+        .await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -142,7 +232,33 @@ pub async fn delete_draft(
     draft_id: String,
     state: State<'_, StorageState>,
 ) -> Result<(), CommandError> {
+    if draft_is_gmail(&state, &draft_id).await? {
+        state.gmail.delete_draft(&draft_id).await?;
+        return Ok(());
+    }
     draft_service(&state).delete(&draft_id).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn resolve_draft_send(
+    draft_id: String,
+    confirmed_sent: bool,
+    state: State<'_, StorageState>,
+) -> Result<(), CommandError> {
+    if draft_is_gmail(&state, &draft_id).await? {
+        return Err(CommandError::new(
+            "invalid",
+            "для Gmail это действие недоступно",
+        ));
+    }
+    let service = draft_service(&state);
+    service
+        .resolve_uncertain_send(&draft_id, confirmed_sent)
+        .await?;
+    if confirmed_sent {
+        service.delete(&draft_id).await?;
+    }
     Ok(())
 }
 

@@ -3,6 +3,9 @@
 **/target/
 **/*.rs.bk
 *.pdb
+*.exe
+*.msi
+*.msix
 
 # Node.js / Vite
 node_modules/
@@ -22,15 +25,21 @@ pnpm-debug.log*
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite-journal
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
 
 # Логи и временные файлы
 *.log
 *.tmp
 *.temp
+*.bak
 *.swp
 *.swo
 *~
@@ -49,7 +58,18 @@ $RECYCLE.BIN/
 !.env.example
 *.local.json
 *.local.toml
+/profile/
+/profiles/
+**/profile/
+**/profiles/
+/diagnostics/
+/diagnostic-profiles/
+/spannercg.json
+/docs/PROJECT_STATE.md
+/RustMail_TZ.md
+/.mlai/CONVENTIONS.md
 .mlai/attachments/
+.spannercg/
 
 # Редакторы
 .vscode/*

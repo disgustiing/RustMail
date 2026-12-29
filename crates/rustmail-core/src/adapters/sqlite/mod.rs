@@ -15,7 +15,7 @@ pub use drafts::DraftRepo;
 pub use mailboxes::{MailboxRecord, MailboxRepo, NewMailbox};
 pub use messages::{
     AttachmentRecord, MessageBodyRecord, MessageCursor, MessageFilter, MessageRecord, MessageRepo,
-    MessageSort, NewAttachment, NewMessage, MESSAGE_TEXT_COLLATION,
+    MessageSort, NewAttachment, NewMessage, StagedImapMessage, MESSAGE_TEXT_COLLATION,
 };
 pub use search::{build_fts_query, search_messages, SearchFilter, SearchHit};
 pub use settings::SettingsRepo;

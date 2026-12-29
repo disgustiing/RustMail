@@ -86,53 +86,100 @@ pub async fn send_message(
     state: State<'_, StorageState>,
 ) -> Result<SendReport, CommandError> {
     let command_started = Instant::now();
-    // Вложения черновика: читаются из BlobStore до SMTP; ошибка блоба не
-    // теряет черновик — команда возвращается с ошибкой, письмо не отправлялось.
     let mut request = request;
-    if let Some(draft_id) = draft_id.as_deref() {
-        let service = super::drafts::attachment_service(&state);
-        for attachment in service.list(draft_id).await? {
-            let content = state
-                .blobs
-                .get(&attachment.blob_sha256)
-                .map_err(CommandError::from)?;
-            if content.is_empty() && attachment.size > 0 {
-                return Err(CommandError::new(
-                    "blob_missing",
-                    format!("файл вложения недоступен: {}", attachment.file_name),
-                ));
-            }
-            request
-                .attachments
-                .push(rustmail_core::ports::mail::OutboundAttachment {
-                    file_name: attachment.file_name,
-                    mime_type: attachment.mime_type,
-                    content,
-                });
+    let record = AccountRepo::new(state.pool.clone())
+        .get(&request.account_id)
+        .await?
+        .ok_or_else(|| CommandError::new("not_found", "аккаунт не найден"))?;
+    let is_gmail = rustmail_core::services::sync_backend::backend_for(&record)?
+        == rustmail_core::services::sync_backend::SyncBackend::GmailRest;
+    let imap_drafts = super::drafts::draft_service_for(&state);
+    if !is_gmail {
+        if let Some(id) = draft_id.as_deref() {
+            imap_drafts.begin_send(id, &request.account_id).await?;
         }
     }
-    let result = send_service(&state).send(&request).await;
+    // Read attachments after claiming the draft. Concurrent autosave and
+    // attachment writes are rejected by the repository at this point.
+    let attachment_result: Result<(), CommandError> = async {
+        if let Some(draft_id) = draft_id.as_deref() {
+            let service = super::drafts::attachment_service(&state);
+            for attachment in service.list(draft_id).await? {
+                let content = state
+                    .blobs
+                    .get(&attachment.blob_sha256)
+                    .map_err(CommandError::from)?;
+                if content.is_empty() && attachment.size > 0 {
+                    return Err(CommandError::new(
+                        "blob_missing",
+                        format!("файл вложения недоступен: {}", attachment.file_name),
+                    ));
+                }
+                request
+                    .attachments
+                    .push(rustmail_core::ports::mail::OutboundAttachment {
+                        file_name: attachment.file_name,
+                        mime_type: attachment.mime_type,
+                        content,
+                    });
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = attachment_result {
+        if !is_gmail {
+            if let Some(id) = draft_id.as_deref() {
+                imap_drafts
+                    .record_send_result(id, rustmail_core::domain::draft::DraftSendState::Active)
+                    .await?;
+            }
+        }
+        return Err(err);
+    }
+    let result = if is_gmail {
+        state.gmail.send_message(&request).await
+    } else {
+        send_service(&state).send(&request).await
+    };
     match &result {
         Ok(SendReport::Sent { message_id, copy }) => {
-            tracing::info!(account_id = %request.account_id, message_id = %message_id, ?copy, "письмо отправлено");
+            tracing::info!(account_id = %request.account_id, message_id = %message_id, ?copy, backend = if is_gmail { "gmail_rest" } else { "smtp" }, "письмо отправлено");
         }
         Ok(SendReport::Indeterminate { message_id, .. }) => {
-            tracing::warn!(account_id = %request.account_id, message_id = %message_id, "результат SMTP-отправки неопределён");
+            tracing::warn!(account_id = %request.account_id, message_id = %message_id, backend = if is_gmail { "gmail_rest" } else { "smtp" }, "результат отправки неопределён");
         }
         Err(err) => {
             tracing::warn!(account_id = %request.account_id, error = %err, "письмо не отправлено");
         }
     }
+    if !is_gmail {
+        if let Some(id) = draft_id.as_deref() {
+            use rustmail_core::domain::draft::DraftSendState;
+            let next = match &result {
+                Ok(SendReport::Sent { .. }) => DraftSendState::SentPendingCleanup,
+                Ok(SendReport::Indeterminate { .. }) => DraftSendState::Indeterminate,
+                Err(_) => DraftSendState::Active,
+            };
+            if let Err(err) = imap_drafts.record_send_result(id, next).await {
+                tracing::error!(draft_id = id, error = %err, "состояние отправки черновика не сохранено");
+                // The persisted `sending` state blocks a repeat after a crash
+                // or database failure. Return the transport outcome below.
+            }
+        }
+    }
     let report = result?;
     // Черновик удаляется только при подтверждённой отправке (Sent). При
-    // ошибке SMTP, неопределённом результате или ошибке удаления черновик
+    // ошибке, неопределённом результате или ошибке удаления черновик
     // остаётся доступным локально.
     if matches!(&report, SendReport::Sent { .. }) {
         if let Some(draft_id) = draft_id.as_deref() {
-            match super::drafts::draft_service_for(&state)
-                .delete(draft_id)
-                .await
-            {
+            let deleted = if is_gmail {
+                state.gmail.delete_draft(draft_id).await
+            } else {
+                imap_drafts.delete(draft_id).await
+            };
+            match deleted {
                 Ok(()) => tracing::info!(draft_id, "черновик удалён после отправки"),
                 Err(err) => tracing::warn!(
                     draft_id,
@@ -153,6 +200,7 @@ pub async fn send_message(
         // передано SMTP и подтверждено APPEND. Задача одна, использует ту же
         // блокировку синхронизации, что и ручное обновление.
         let sync = sync_service(&state);
+        let router = state.sync_router.clone();
         let coordinator = state.sync.clone();
         let emitter = app.clone();
         let account_id = request.account_id.clone();
@@ -166,7 +214,32 @@ pub async fn send_message(
                 );
                 return;
             };
-            let outcome = refresh_after_send(&sync, &account_id, &refresh_report, |_| {}).await;
+            let outcome = if is_gmail {
+                match router.sync_gmail(&account_id).await {
+                    Ok(summary) => {
+                        tracing::info!(
+                            account_id = %account_id,
+                            refresh_after_send_ms = refresh_started.elapsed().as_millis() as u64,
+                            mode = %summary.mode,
+                            added = summary.added,
+                            updated = summary.updated,
+                            "локальное состояние Gmail обновлено после отправки"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            refresh_after_send_ms = refresh_started.elapsed().as_millis() as u64,
+                            error = %err,
+                            "отправка выполнена, но Gmail-синхронизация не удалась"
+                        );
+                        None
+                    }
+                }
+            } else {
+                refresh_after_send(&sync, &account_id, &refresh_report, |_| {}).await
+            };
             let refresh_after_send_ms = refresh_started.elapsed().as_millis() as u64;
             match outcome {
                 Some(Ok(summary)) => tracing::info!(

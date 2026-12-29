@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+pub use rustls::RootCertStore;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::Serialize;
 use url::Url;
 use webpki_roots::TLS_SERVER_ROOTS;
@@ -244,6 +245,9 @@ pub struct HttpsTarget {
 pub fn parse_target(raw_url: &str) -> Result<HttpsTarget, OneClickError> {
     let validated = validate_https_url(raw_url).ok_or(OneClickError::InvalidTarget)?;
     let url = Url::parse(&validated).map_err(|_| OneClickError::InvalidTarget)?;
+    if url.fragment().is_some() {
+        return Err(OneClickError::InvalidTarget);
+    }
     let host = url
         .host_str()
         .ok_or(OneClickError::InvalidTarget)?
@@ -988,7 +992,7 @@ mod tests {
     #[test]
     fn redirect_response_reads_location_and_post_sent_only_once() {
         let mut stream = FakeStream {
-            response: b"HTTP/1.1 302 Found\r\nLocation: https://winline.ru/unsub\r\n\r\n",
+            response: b"HTTP/1.1 302 Found\r\nLocation: https://example.com/unsub\r\n\r\n",
             writes: 0,
             read_done: false,
         };
@@ -998,7 +1002,7 @@ mod tests {
             result,
             Ok(ResponseHead {
                 status: 302,
-                location: Some("https://winline.ru/unsub".into())
+                location: Some("https://example.com/unsub".into())
             })
         );
         assert_eq!(stream.writes, 1, "POST must be written exactly once");
@@ -1021,5 +1025,652 @@ mod tests {
             })
         );
         assert_eq!(stream.writes, 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.0 token endpoint: POST application/x-www-form-urlencoded (RFC 6749 §4.1.3).
+//
+// Тот же TLS-стек rustls + webpki-roots и те же проверки цели (только https,
+// публичные IP, без userinfo), что у One-Click. Отличия политики:
+// - тело запроса — форма, ответ читается целиком (до `FORM_RESPONSE_LIMIT`);
+// - 3xx не преследуются: token endpoint не должен перенаправлять запрос
+//   с authorization code / refresh token (любой 3xx — ошибка);
+// - токены, тело формы и URL не попадают в ошибки и логи.
+// ---------------------------------------------------------------------------
+
+/// Максимальный размер ответа token endpoint (заголовки отдельно).
+pub const FORM_RESPONSE_LIMIT: usize = 64 * 1024;
+/// Таймаут запроса к token endpoint по умолчанию.
+pub const FORM_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormPostResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FormPostError {
+    #[error("некорректный адрес token endpoint")]
+    InvalidTarget,
+    #[error("адрес token endpoint не является публичным")]
+    BlockedAddress,
+    #[error("не удалось разрешить адрес token endpoint")]
+    Resolve,
+    #[error("не удалось подключиться к token endpoint")]
+    Connect,
+    #[error("ошибка TLS при обращении к token endpoint")]
+    Tls,
+    #[error("сетевая ошибка при обращении к token endpoint")]
+    Io,
+    #[error("таймаут обращения к token endpoint")]
+    Timeout,
+    #[error("некорректный HTTP-ответ token endpoint")]
+    Protocol,
+    #[error("token endpoint вернул редирект (HTTP {0}) — редиректы запрещены")]
+    Redirect(u16),
+    #[error("ответ token endpoint превышает допустимый размер")]
+    ResponseTooLarge,
+}
+
+impl FormPostError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidTarget => "invalid_target",
+            Self::BlockedAddress => "blocked_address",
+            Self::Resolve => "resolve",
+            Self::Connect => "connect",
+            Self::Tls => "tls",
+            Self::Io => "io",
+            Self::Timeout => "timeout",
+            Self::Protocol => "protocol",
+            Self::Redirect(_) => "redirect",
+            Self::ResponseTooLarge => "response_too_large",
+        }
+    }
+}
+
+fn build_form_request(target: &HttpsTarget, body: &[u8]) -> Vec<u8> {
+    let mut head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustMail\r\nAccept: application/json\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host,
+        body.len()
+    )
+    .into_bytes();
+    head.extend_from_slice(body);
+    head
+}
+
+/// Проверка цели token endpoint: только https-домен (не localhost/IP), порт 443
+/// или явный, без userinfo. Переиспользует правила `parse_target`.
+pub fn parse_form_target(raw_url: &str) -> Result<HttpsTarget, FormPostError> {
+    parse_target(raw_url).map_err(|err| match err {
+        OneClickError::BlockedAddress => FormPostError::BlockedAddress,
+        OneClickError::InvalidTarget => FormPostError::InvalidTarget,
+        _ => FormPostError::InvalidTarget,
+    })
+}
+
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    for raw_line in headers.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case(name) {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Максимальный размер ответа Gmail REST API (тело письма в base64url).
+pub const GMAIL_RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Читает полный HTTP-ответ (заголовки + тело) с лимитом и без редиректов.
+#[cfg(test)]
+fn exchange_form_stream<S: Read + Write>(
+    stream: &mut S,
+    request: &[u8],
+    deadline: Instant,
+) -> Result<FormPostResponse, FormPostError> {
+    exchange_form_stream_with_limit(stream, request, deadline, FORM_RESPONSE_LIMIT)
+}
+
+fn exchange_form_stream_with_limit<S: Read + Write>(
+    stream: &mut S,
+    request: &[u8],
+    deadline: Instant,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    stream
+        .write_all(request)
+        .and_then(|_| stream.flush())
+        .map_err(|err| match map_io(&err) {
+            OneClickError::Timeout => FormPostError::Timeout,
+            _ => FormPostError::Io,
+        })?;
+    tracing::debug!(
+        stage = "http_request_sent",
+        http_request_sent = true,
+        "HTTPS-запрос отправлен"
+    );
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut status: u16 = 0;
+    let mut content_type: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                return Err(match map_io(&err) {
+                    OneClickError::Timeout => FormPostError::Timeout,
+                    _ => FormPostError::Io,
+                })
+            }
+        };
+        raw.extend_from_slice(&buf[..n]);
+        if raw.len() > limit + 16 * 1024 {
+            return Err(FormPostError::ResponseTooLarge);
+        }
+        if header_end.is_none() {
+            if let Some(idx) = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|idx| idx + 4)
+                .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|idx| idx + 2))
+            {
+                let head_text = String::from_utf8_lossy(&raw[..idx]).to_string();
+                let (code, rest) =
+                    parse_status_line(&head_text).map_err(|_| FormPostError::Protocol)?;
+                tracing::debug!(
+                    stage = "http_status",
+                    http_status = code,
+                    "получен HTTP-статус"
+                );
+                if (300..=399).contains(&code) {
+                    return Err(FormPostError::Redirect(code));
+                }
+                if !(200..=299).contains(&code) && !(400..=599).contains(&code) {
+                    return Err(FormPostError::Protocol);
+                }
+                let headers_block = match rest.find("\r\n\r\n") {
+                    Some(pos) => &rest[..pos],
+                    None => rest,
+                };
+                if let Some(value) = header_value(headers_block, "content-length") {
+                    content_length = value.parse::<usize>().ok();
+                    if content_length.is_some_and(|len| len > limit) {
+                        return Err(FormPostError::ResponseTooLarge);
+                    }
+                }
+                chunked = header_value(headers_block, "transfer-encoding")
+                    .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+                content_type = header_value(headers_block, "content-type")
+                    .map(|value| value.trim().to_string());
+                status = code;
+                header_end = Some(idx);
+            }
+        }
+        if let Some(start) = header_end {
+            let body_len = raw.len() - start;
+            if !chunked {
+                if let Some(len) = content_length {
+                    if body_len >= len {
+                        break;
+                    }
+                }
+            } else if raw[start..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
+    let start = header_end.ok_or(if Instant::now() >= deadline {
+        FormPostError::Timeout
+    } else {
+        FormPostError::Protocol
+    })?;
+    let body_raw = &raw[start..];
+    let body_owned;
+    let body: &[u8] = if chunked {
+        body_owned = decode_chunked_with_limit(body_raw, limit)?;
+        &body_owned
+    } else if let Some(len) = content_length {
+        if body_raw.len() < len {
+            return Err(FormPostError::Protocol);
+        }
+        &body_raw[..len]
+    } else {
+        strip_chunked_tail(body_raw)
+    };
+    if body.len() > limit {
+        return Err(FormPostError::ResponseTooLarge);
+    }
+    Ok(FormPostResponse {
+        status,
+        content_type,
+        body: body.to_vec(),
+    })
+}
+
+fn strip_chunked_tail(body: &[u8]) -> &[u8] {
+    body
+}
+
+fn decode_chunked_with_limit(mut raw: &[u8], limit: usize) -> Result<Vec<u8>, FormPostError> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or(FormPostError::Protocol)?;
+        let line = std::str::from_utf8(&raw[..line_end]).map_err(|_| FormPostError::Protocol)?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| FormPostError::Protocol)?;
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if raw.len() < size + 2 {
+            return Err(FormPostError::Protocol);
+        }
+        if out.len() + size > limit {
+            return Err(FormPostError::ResponseTooLarge);
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
+    Ok(out)
+}
+
+fn exchange_form(
+    target: &HttpsTarget,
+    addrs: &[SocketAddr],
+    roots: &RootCertStore,
+    request: &[u8],
+    deadline: Instant,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    let mut last_err = FormPostError::Connect;
+    let mut tcp: Option<TcpStream> = None;
+    for addr in addrs {
+        let timeout = remaining(deadline).map_err(|_| FormPostError::Timeout)?;
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(err) => {
+                last_err = if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    FormPostError::Timeout
+                } else {
+                    FormPostError::Connect
+                };
+            }
+        }
+    }
+    let mut tcp = tcp.ok_or(last_err)?;
+    let io_timeout = remaining(deadline).map_err(|_| FormPostError::Timeout)?;
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
+
+    let config = tls_config(roots).map_err(|_| FormPostError::Tls)?;
+    let server_name =
+        ServerName::try_from(target.host.clone()).map_err(|_| FormPostError::InvalidTarget)?;
+    let mut conn =
+        ClientConnection::new(Arc::new(config), server_name).map_err(|_| FormPostError::Tls)?;
+    conn.complete_io(&mut tcp).map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            FormPostError::Timeout
+        } else {
+            FormPostError::Tls
+        }
+    })?;
+    let mut stream = StreamOwned::new(conn, tcp);
+    let timeout = remaining(deadline).map_err(|_| FormPostError::Timeout)?;
+    let _ = stream.sock.set_read_timeout(Some(timeout));
+    let _ = stream.sock.set_write_timeout(Some(timeout));
+    exchange_form_stream_with_limit(&mut stream, request, deadline, limit)
+}
+
+/// POST формы на token endpoint. Синхронный вызов — запускать через
+/// `spawn_blocking`. 3xx — ошибка `Redirect`, без повторной отправки.
+pub fn post_form_with_timeout(
+    raw_url: &str,
+    body: &str,
+    roots: &RootCertStore,
+    timeout: Duration,
+) -> Result<FormPostResponse, FormPostError> {
+    let deadline = Instant::now() + timeout;
+    let target = parse_form_target(raw_url)?;
+    let addrs = resolve_public(&target.host, target.port, deadline).map_err(|err| match err {
+        OneClickError::BlockedAddress => FormPostError::BlockedAddress,
+        OneClickError::Resolve => FormPostError::Resolve,
+        OneClickError::Timeout => FormPostError::Timeout,
+        OneClickError::InvalidTarget => FormPostError::InvalidTarget,
+        _ => FormPostError::Connect,
+    })?;
+    let request = build_form_request(&target, body.as_bytes());
+    exchange_form(
+        &target,
+        &addrs,
+        roots,
+        &request,
+        deadline,
+        FORM_RESPONSE_LIMIT,
+    )
+}
+
+pub fn post_form(
+    raw_url: &str,
+    body: &str,
+    roots: &RootCertStore,
+) -> Result<FormPostResponse, FormPostError> {
+    post_form_with_timeout(raw_url, body, roots, FORM_TIMEOUT)
+}
+
+/// GET JSON с `Authorization: Bearer` (профиль OIDC userinfo). Тот же транспорт
+/// и та же политика цели, что у token endpoint; токен не логируется и не попадает
+/// в текст ошибок.
+pub fn get_json_with_bearer(
+    raw_url: &str,
+    bearer: &str,
+    roots: &RootCertStore,
+    timeout: Duration,
+) -> Result<FormPostResponse, FormPostError> {
+    get_json_with_bearer_limit(raw_url, bearer, roots, timeout, FORM_RESPONSE_LIMIT)
+}
+
+/// GET JSON с `Authorization: Bearer` и явным лимитом размера ответа (Gmail API).
+pub fn get_json_with_bearer_limit(
+    raw_url: &str,
+    bearer: &str,
+    roots: &RootCertStore,
+    timeout: Duration,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    if bearer.is_empty() || bearer.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(FormPostError::InvalidTarget);
+    }
+    let deadline = Instant::now() + timeout;
+    let target = parse_form_target(raw_url)?;
+    let addrs = resolve_public(&target.host, target.port, deadline).map_err(|err| match err {
+        OneClickError::BlockedAddress => FormPostError::BlockedAddress,
+        OneClickError::Resolve => FormPostError::Resolve,
+        OneClickError::Timeout => FormPostError::Timeout,
+        OneClickError::InvalidTarget => FormPostError::InvalidTarget,
+        _ => FormPostError::Connect,
+    })?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustMail\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        target.path, target.host, bearer
+    )
+    .into_bytes();
+    exchange_form(&target, &addrs, roots, &request, deadline, limit)
+}
+
+/// JSON POST с `Authorization: Bearer` (Gmail API: отправка и черновики).
+pub fn post_json_with_bearer_limit(
+    raw_url: &str,
+    bearer: &str,
+    body: &[u8],
+    roots: &RootCertStore,
+    timeout: Duration,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    send_json_with_bearer("POST", raw_url, bearer, Some(body), roots, timeout, limit)
+}
+
+/// JSON PUT с `Authorization: Bearer` (Gmail API: обновление черновика).
+pub fn put_json_with_bearer_limit(
+    raw_url: &str,
+    bearer: &str,
+    body: &[u8],
+    roots: &RootCertStore,
+    timeout: Duration,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    send_json_with_bearer("PUT", raw_url, bearer, Some(body), roots, timeout, limit)
+}
+
+/// DELETE с `Authorization: Bearer` (Gmail API: удаление черновика).
+pub fn delete_with_bearer_limit(
+    raw_url: &str,
+    bearer: &str,
+    roots: &RootCertStore,
+    timeout: Duration,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    send_json_with_bearer("DELETE", raw_url, bearer, None, roots, timeout, limit)
+}
+
+fn send_json_with_bearer(
+    method: &str,
+    raw_url: &str,
+    bearer: &str,
+    body: Option<&[u8]>,
+    roots: &RootCertStore,
+    timeout: Duration,
+    limit: usize,
+) -> Result<FormPostResponse, FormPostError> {
+    if bearer.is_empty() || bearer.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(FormPostError::InvalidTarget);
+    }
+    let deadline = Instant::now() + timeout;
+    let target = parse_form_target(raw_url)?;
+    let addrs = resolve_public(&target.host, target.port, deadline).map_err(|err| match err {
+        OneClickError::BlockedAddress => FormPostError::BlockedAddress,
+        OneClickError::Resolve => FormPostError::Resolve,
+        OneClickError::Timeout => FormPostError::Timeout,
+        OneClickError::InvalidTarget => FormPostError::InvalidTarget,
+        _ => FormPostError::Connect,
+    })?;
+    let mut request = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustMail\r\nAccept: application/json\r\nAuthorization: Bearer {bearer}\r\n",
+        target.path, target.host
+    );
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    let mut bytes = request.into_bytes();
+    if let Some(body) = body {
+        bytes.extend_from_slice(body);
+    }
+    exchange_form(&target, &addrs, roots, &bytes, deadline, limit)
+}
+
+#[cfg(test)]
+mod oauth_transport_tests {
+    use super::*;
+
+    struct MockStream {
+        response: Vec<u8>,
+        pos: usize,
+        written: Vec<u8>,
+    }
+
+    impl MockStream {
+        fn new(response: impl Into<Vec<u8>>) -> Self {
+            Self {
+                response: response.into(),
+                pos: 0,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = &self.response[self.pos..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn form_request() -> Vec<u8> {
+        b"POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n".to_vec()
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn form_response_returns_status_and_body() {
+        let mut stream = MockStream::new(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_vec(),
+        );
+        let reply = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"{\"ok\":true}");
+        assert!(stream.written.starts_with(b"POST /token HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn oauth_error_status_is_returned_to_the_library() {
+        let body = br#"{"error":"invalid_grant"}"#;
+        let mut response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let mut stream = MockStream::new(response);
+        let reply = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap();
+        assert_eq!(reply.status, 400);
+        assert_eq!(reply.body, body);
+    }
+
+    #[test]
+    fn redirects_are_rejected_and_never_followed() {
+        for code in [301u16, 302, 303, 307, 308] {
+            let response = format!(
+                "HTTP/1.1 {code} Redirect\r\nLocation: https://evil.example/token\r\nContent-Length: 0\r\n\r\n"
+            );
+            let mut stream = MockStream::new(response.into_bytes());
+            let err = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap_err();
+            assert_eq!(err, FormPostError::Redirect(code), "код {code}");
+            assert_eq!(
+                stream.written,
+                form_request(),
+                "повторный запрос не отправлен"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_content_length_is_rejected() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            FORM_RESPONSE_LIMIT + 1
+        );
+        let mut stream = MockStream::new(response.into_bytes());
+        let err = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap_err();
+        assert_eq!(err, FormPostError::ResponseTooLarge);
+    }
+
+    #[test]
+    fn oversized_body_without_content_length_is_rejected() {
+        let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        response.extend(vec![b'a'; FORM_RESPONSE_LIMIT + 17 * 1024]);
+        let mut stream = MockStream::new(response);
+        let err = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap_err();
+        assert_eq!(err, FormPostError::ResponseTooLarge);
+    }
+
+    #[test]
+    fn chunked_response_is_decoded_with_limit() {
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                .to_vec();
+        let mut stream = MockStream::new(response.clone());
+        let reply = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap();
+        assert_eq!(reply.body, b"hello world");
+
+        response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let big = format!("{:x}\r\n", FORM_RESPONSE_LIMIT + 1);
+        response.extend_from_slice(big.as_bytes());
+        response.extend(vec![b'b'; FORM_RESPONSE_LIMIT + 1]);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut stream = MockStream::new(response);
+        let err = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap_err();
+        assert_eq!(err, FormPostError::ResponseTooLarge);
+    }
+
+    #[test]
+    fn invalid_status_line_is_protocol_error() {
+        let mut stream = MockStream::new(b"NOT HTTP\r\n\r\n".to_vec());
+        let err = exchange_form_stream(&mut stream, &form_request(), deadline()).unwrap_err();
+        assert_eq!(err, FormPostError::Protocol);
+    }
+
+    #[test]
+    fn form_target_requires_https_public_host() {
+        let target = parse_form_target("https://oauth2.googleapis.com/token").unwrap();
+        assert_eq!(target.host, "oauth2.googleapis.com");
+        assert_eq!(target.path, "/token");
+
+        for bad in [
+            "http://oauth2.googleapis.com/token",
+            "https://localhost/token",
+            "https://127.0.0.1/token",
+            "https://user:pass@oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com/token#frag",
+        ] {
+            assert!(
+                parse_form_target(bad).is_err(),
+                "должен быть отклонён: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_request_carries_urlencoded_body() {
+        let target = parse_form_target("https://oauth2.googleapis.com/token").unwrap();
+        let request = build_form_request(&target, b"grant_type=authorization_code");
+        let text = String::from_utf8(request).unwrap();
+        assert!(text.starts_with("POST /token HTTP/1.1\r\n"));
+        assert!(text.contains("Host: oauth2.googleapis.com\r\n"));
+        assert!(text.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+        assert!(text.contains(&format!(
+            "Content-Length: {}\r\n",
+            "grant_type=authorization_code".len()
+        )));
+        assert!(text.ends_with("\r\n\r\ngrant_type=authorization_code"));
     }
 }

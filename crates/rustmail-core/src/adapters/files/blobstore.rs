@@ -41,6 +41,7 @@ impl BlobStore {
         let store = Self { root };
         store.create_dir(&store.blobs_dir())?;
         store.create_dir(&store.tmp_dir())?;
+        store.create_dir(&store.trash_dir())?;
         Ok(store)
     }
 
@@ -54,6 +55,10 @@ impl BlobStore {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.root.join("tmp")
+    }
+
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join("trash")
     }
 
     pub fn validate_sha256(sha256: &str) -> CoreResult<()> {
@@ -244,6 +249,120 @@ impl BlobStore {
                 "не удалось получить размер блоба: {err}"
             ))),
         }
+    }
+
+    /// Строгое имя файла карантина: `<sha256>-<16 hex nonce>`.
+    pub fn validate_quarantine_name(name: &str) -> CoreResult<()> {
+        if name.len() == 64 + 1 + 16 {
+            let (sha, nonce) = name.split_at(64);
+            let nonce = &nonce[1..];
+            let valid_nonce = name.as_bytes()[64] == b'-'
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if valid_nonce && Self::validate_sha256(sha).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(CoreError::Invalid(format!(
+            "некорректное имя карантина блоба: {}",
+            name.chars().take(96).collect::<String>()
+        )))
+    }
+
+    pub fn new_quarantine_name(sha256: &str) -> CoreResult<String> {
+        Self::validate_sha256(sha256)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur| dur.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let nonce = now.rotate_left(17) ^ (seq & 0xffff_ffff);
+        Ok(format!("{sha256}-{nonce:016x}"))
+    }
+
+    fn quarantine_path(&self, name: &str) -> CoreResult<PathBuf> {
+        Self::validate_quarantine_name(name)?;
+        Ok(self.trash_dir().join(name))
+    }
+
+    pub fn quarantine_exists(&self, name: &str) -> CoreResult<bool> {
+        let path = self.quarantine_path(name)?;
+        Ok(path.is_file())
+    }
+
+    /// Атомарно перемещает файл блоба в карантин. Отсутствие исходного файла
+    /// не ошибка; возвращает `true`, только если файл был перемещён.
+    pub fn quarantine_blob(&self, sha256: &str, name: &str) -> CoreResult<bool> {
+        let final_path = self.blob_path(sha256)?;
+        let trash_path = self.quarantine_path(name)?;
+        self.create_dir(&self.trash_dir())?;
+        match fs::rename(&final_path, &trash_path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CoreError::Storage(format!(
+                "не удалось переместить блоб в карантин: {err}"
+            ))),
+        }
+    }
+
+    /// Возвращает файл из карантина на место, если итогового файла нет.
+    pub fn restore_quarantined(&self, name: &str, sha256: &str) -> CoreResult<bool> {
+        let final_path = self.blob_path(sha256)?;
+        let trash_path = self.quarantine_path(name)?;
+        if final_path.is_file() {
+            return Ok(false);
+        }
+        if let Some(parent) = final_path.parent() {
+            self.create_dir(parent)?;
+        }
+        match fs::rename(&trash_path, &final_path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CoreError::Storage(format!(
+                "не удалось вернуть блоб из карантина: {err}"
+            ))),
+        }
+    }
+
+    /// Удаляет файл карантина; отсутствие файла не ошибка.
+    pub fn remove_quarantined(&self, name: &str) -> CoreResult<bool> {
+        let path = self.quarantine_path(name)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CoreError::Storage(format!(
+                "не удалось удалить файл карантина блоба: {err}"
+            ))),
+        }
+    }
+
+    /// Имена файлов карантина (только корректного формата).
+    pub fn list_quarantine_names(&self) -> CoreResult<Vec<String>> {
+        let dir = self.trash_dir();
+        let mut names = Vec::new();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+            Err(err) => {
+                return Err(CoreError::Storage(format!(
+                    "не удалось прочитать каталог карантина: {err}"
+                )))
+            }
+        };
+        for entry in entries {
+            let entry = entry
+                .map_err(|err| CoreError::Storage(format!("ошибка чтения карантина: {err}")))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if Self::validate_quarantine_name(name).is_ok() && path.is_file() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 
     /// Удаляет файл блоба; отсутствие файла считается успешным результатом.

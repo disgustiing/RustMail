@@ -175,6 +175,11 @@
     updateFormatStates();
   }
 
+  function formatBlock(tag: "p" | "h1" | "h2" | "h3") {
+    if (format !== "text/html") return;
+    exec("formatBlock", tag);
+  }
+
   /**
    * Переключение модификатора. При схлопнутом курсоре каждый формат хранит
    * собственное намерение в `pendingIntent`, независимо от остальных: браузер
@@ -311,6 +316,11 @@
     if (linkError && linkOpen) linkError = null;
   }
 
+  function onRichFocus() {
+    document.execCommand("defaultParagraphSeparator", false, "p");
+    updateFormatStates();
+  }
+
   function onRichPaste(event: ClipboardEvent) {
     // Вставка как обычный текст: не тащим в письмо чужой HTML и скрипты.
     const textData = event.clipboardData?.getData("text/plain");
@@ -418,7 +428,7 @@
         bind:this={richEl}
         oninput={onRichInput}
         onpaste={onRichPaste}
-        onfocus={updateFormatStates}
+        onfocus={onRichFocus}
         onkeyup={updateFormatStates}
         onmouseup={updateFormatStates}
         onblur={syncRichToModel}
@@ -470,6 +480,23 @@
     </div>
 
     {#if format === "text/html"}
+      <span class="sep" aria-hidden="true"></span>
+
+      <div class="group" role="group" aria-label={t("compose.formatGroupBlocks")}>
+        <button type="button" class="tool wide" disabled={disabled}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => formatBlock("p")}>{t("compose.paragraph")}</button>
+        <button type="button" class="tool" disabled={disabled} aria-label={t("compose.heading1")}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => formatBlock("h1")}>H1</button>
+        <button type="button" class="tool" disabled={disabled} aria-label={t("compose.heading2")}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => formatBlock("h2")}>H2</button>
+        <button type="button" class="tool" disabled={disabled} aria-label={t("compose.heading3")}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => formatBlock("h3")}>H3</button>
+      </div>
+
       <span class="sep" aria-hidden="true"></span>
 
       <div class="group" role="group" aria-label={t("compose.formatGroupText")}>
@@ -712,6 +739,17 @@
   .rich :global(ol) {
     margin: 4px 0;
     padding-left: 20px;
+  }
+
+  .rich :global(p) {
+    margin: 0 0 0.6em;
+  }
+
+  .rich :global(h1),
+  .rich :global(h2),
+  .rich :global(h3) {
+    margin: 0.55em 0 0.3em;
+    line-height: 1.25;
   }
 
   .rich :global(blockquote) {

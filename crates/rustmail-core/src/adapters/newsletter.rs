@@ -7,6 +7,7 @@
 //! заголовков — недоверенные данные письма: каждое ограничено по длине,
 //! проверяется по схеме и не используется без валидации.
 
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Максимальная длина сырого значения любого List-* заголовка.
@@ -40,7 +41,7 @@ pub struct MailtoTarget {
 }
 
 /// Нормализованные метаданные рассылки, сохраняемые в SQLite.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewsletterMeta {
     pub is_newsletter: bool,
     pub list_id: Option<String>,

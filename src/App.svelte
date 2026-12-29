@@ -1,4 +1,6 @@
 <script lang="ts">
+  const smtpTestProfile = import.meta.env.VITE_RUSTMAIL_SMTP_TEST_PROFILE === "1";
+  const draftRecoveryProfile = import.meta.env.VITE_RUSTMAIL_DRAFT_RECOVERY_PROFILE === "1";
   import { onDestroy, onMount } from "svelte";
   import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -11,9 +13,14 @@
     newsletterMessages as fetchNewsletterMessages,
     listDrafts,
     deleteDraft,
+    recoverDraftSync,
+    resolveDraftAppend,
+    resolveDraftDelete,
+    resolveDraftSend,
     markMailboxSeen,
     markMessageSeen,
     markMessagesSeen,
+    markMessagesUnread,
     deleteForever,
     moveMailboxMessages,
     moveMessages,
@@ -25,12 +32,18 @@
   } from "./lib/api";
   import { t } from "./lib/i18n";
   import { handleAccountSynced } from "./lib/accountSynced";
+  import {
+    accountDisplayName,
+    accountProviderKey,
+    isStaleAccountResponse,
+    resolveActiveAccountId,
+    switchAccountId,
+  } from "./lib/accountSwitch";
   import { DEFAULT_APP_SETTINGS, normalizeAppSettings } from "./lib/privacySettings";
   import type { AppSettings } from "./lib/types";
   import { buildFolderTree, folderLabel, visibleFolderRows } from "./lib/folderTree";
 import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compose";
   import AccountManager from "./lib/components/AccountManager.svelte";
-  import LinkSpike from "./lib/components/LinkSpike.svelte";
   import MailListView from "./lib/components/MailListView.svelte";
   import DraftListView from "./lib/components/DraftListView.svelte";
   import { bulkTarget, canSelectAllInFolder, selectionCount } from "./lib/selection";
@@ -83,15 +96,25 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   } from "./lib/types";
 
   type SyncMode = "idle" | "folder" | "account";
-  type BulkKind = "seen" | "allSeen" | "archive" | "unarchive" | "trash" | "restore" | "deleteForever";
+  type BulkKind =
+    | "seen"
+    | "unread"
+    | "allSeen"
+    | "archive"
+    | "unarchive"
+    | "spam"
+    | "trash"
+    | "restore"
+    | "deleteForever";
 
-  let spikeOpen = $state(false);
   let accountsOpen = $state(false);
   /** Глобальные настройки приватности из SQLite (таблица `settings`). */
   let privacy = $state<AppSettings>({ ...DEFAULT_APP_SETTINGS });
 
   let accounts = $state<AccountView[]>([]);
   let activeAccountId = $state<string | null>(null);
+  let accountMenuOpen = $state(false);
+  let accountSwitchEl = $state<HTMLDivElement | null>(null);
   let connection = $state<AppInfo | null>(null);
   let loadError = $state<string | null>(null);
   let probeError = $state<string | null>(null);
@@ -124,6 +147,7 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   let messageFilter = $state<MessageFilter>("all");
 
   let syncing = $state<SyncMode>("idle");
+  let syncSeq = 0;
   let syncStatus = $state<string | null>(null);
   let syncError = $state<string | null>(null);
   let syncProgress = $state<SyncProgress | null>(null);
@@ -160,6 +184,21 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   const activeAccount = $derived(
     accounts.find((account) => account.id === activeAccountId) ?? accounts[0] ?? null,
   );
+  const isGmailAccount = $derived(activeAccount?.backend === "gmail_rest");
+  const gmailWritable = $derived(
+    isGmailAccount && activeAccount?.gmailPermission === "read_write",
+  );
+  const gmailReadOnly = $derived(isGmailAccount && !gmailWritable);
+  const gmailPermissionMissing = $derived(
+    isGmailAccount && activeAccount?.gmailPermission === "unknown",
+  );
+  /** Ответ создаёт черновик: доступен и при gmail.modify. */
+  const canReply = $derived(
+    activeAccount?.backend !== "gmail_rest" || activeAccount?.gmailPermission === "read_write",
+  );
+  const gmailDisabledReason = $derived(
+    gmailPermissionMissing ? t("app.gmailReadRequired") : t("app.gmailReadOnly"),
+  );
   const folders = $derived(activeAccount?.mailboxes ?? []);
   const activeFolder = $derived(
     folders.find((folder) => folder.id === activeFolderId) ?? folders[0] ?? null,
@@ -179,9 +218,16 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     unarchiveActionState(activeFolder?.role, hasInboxFolder),
   );
   const archiveEligible = $derived(archiveState.eligible);
-  const archiveAvailable = $derived(archiveState.available);  const archiveHint = $derived(archiveState.missingHint ? t("bulk.noArchiveFolder") : null);
+  const archiveAvailable = $derived(isGmailAccount ? archiveEligible : archiveState.available);
+  const archiveHint = $derived(
+    isGmailAccount ? null : archiveState.missingHint ? t("bulk.noArchiveFolder") : null,
+  );
+  const inSpamFolder = $derived(activeFolder?.role === "spam");
   const selectedCount = $derived(selectionCount(selectAllFolder, folderTotal, selectedIds));
   const inDraftsFolder = $derived(activeFolder?.role === "drafts");
+  const gmailSpamEligible = $derived(
+    gmailWritable && !inTrashFolder && !inSpamFolder && !inDraftsFolder && activeFolder?.role !== "sent",
+  );
   const deleteState = $derived(deleteActionState(activeFolder?.role, hasTrashFolder));
   let drafts = $state<DraftView[]>([]);
   let draftsLoading = $state(false);
@@ -244,6 +290,7 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     if (newsletterView !== null) return;
     if (folders.find((f) => f.id === mailboxId)?.role === "drafts") return;
     const seq = ++listSeq;
+    const accountId = activeAccountId;
     const sort = sortForFolder(sortMap, mailboxId);
     listLoading = true;
     loadingMore = false;
@@ -254,7 +301,13 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
         listMessages(mailboxId, { sort, filter: messageFilter }),
         countMessages(mailboxId),
       ]);
-      if (isStaleResponse(seq, listSeq) || activeFolderId !== mailboxId) return;
+      if (
+        isStaleResponse(seq, listSeq) ||
+        activeFolderId !== mailboxId ||
+        accountId !== activeAccountId
+      ) {
+        return;
+      }
       const loaded = page.messages;
       messages = loaded;
       nextCursor = page.next_cursor;
@@ -265,14 +318,20 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
       selectAllFolder = false;
       selectedId = selectionAfterListLoad(keepId, loaded);
     } catch (error) {
-      if (isStaleResponse(seq, listSeq) || activeFolderId !== mailboxId) return;
+      if (
+        isStaleResponse(seq, listSeq) ||
+        activeFolderId !== mailboxId ||
+        accountId !== activeAccountId
+      ) {
+        return;
+      }
       messages = [];
       nextCursor = null;
       selectedIds = new Set();
       selectAllFolder = false;
       listError = describe(error);
     } finally {
-      if (!isStaleResponse(seq, listSeq)) listLoading = false;
+      if (!isStaleResponse(seq, listSeq) && accountId === activeAccountId) listLoading = false;
     }
   }
 
@@ -282,6 +341,7 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     const accountId = activeAccountId;
     if (!accountId) return;
     const seq = ++newsletterSeq;
+    const request = { accountId, seq };
     listSeq++;
     newsletterView = { mode, key, label, total: 0 };
     newsletterItems = [];
@@ -292,13 +352,15 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     selectAllFolder = false;
     bulkError = null;
     bulkNotice = null;
+    const stale = () =>
+      destroyed || isStaleAccountResponse(request, { accountId: activeAccountId, seq: newsletterSeq });
     try {
       const result = await fetchNewsletterMessages(
         accountId,
         mode === "list" ? key : null,
         mode === "sender" ? key : null,
       );
-      if (seq !== newsletterSeq || destroyed) return;
+      if (stale()) return;
       newsletterItems = result.messages;
       newsletterView = {
         mode: result.mode,
@@ -307,10 +369,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
         total: result.total,
       };
     } catch (error) {
-      if (seq !== newsletterSeq || destroyed) return;
+      if (stale()) return;
       newsletterError = describe(error);
     } finally {
-      if (seq === newsletterSeq) newsletterLoading = false;
+      if (!stale()) newsletterLoading = false;
     }
   }
 
@@ -330,19 +392,24 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     const cursor = nextCursor;
     if (mailboxId === null || !canLoadMore(cursor !== null, listLoading, loadingMore)) return;
     const seq = listSeq;
+    const accountId = activeAccountId;
     const sort = activeSort;
     const filter = messageFilter;
+    const stale = () =>
+      isStaleResponse(seq, listSeq) ||
+      activeFolderId !== mailboxId ||
+      accountId !== activeAccountId;
     loadingMore = true;
     try {
       const page = await listMessages(mailboxId, { sort, filter, cursor });
-      if (isStaleResponse(seq, listSeq) || activeFolderId !== mailboxId) return;
+      if (stale()) return;
       messages = appendPage(messages, page.messages);
       nextCursor = page.next_cursor;
     } catch (error) {
-      if (isStaleResponse(seq, listSeq) || activeFolderId !== mailboxId) return;
+      if (stale()) return;
       listError = describe(error);
     } finally {
-      if (!isStaleResponse(seq, listSeq)) loadingMore = false;
+      if (!stale()) loadingMore = false;
     }
   }
 
@@ -377,34 +444,113 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     void loadMessages(folderId, selectedId);
   }
 
-  async function reloadAccounts(keepSelected = false) {
-    const keepId = keepSelected ? selectedId : null;
-    const loaded = await listAccounts();
-    accounts = loaded;
-    if (!loaded.some((account) => account.id === activeAccountId)) {
-      activeAccountId = loaded[0]?.id ?? null;
-      activeFolderId = null;
-    }
-    const account = loaded.find((a) => a.id === activeAccountId) ?? loaded[0] ?? null;
+  /** Сбрасывает всё состояние почтового контекста при смене активного аккаунта
+   *  и делает ответы запросов прежнего аккаунта устаревшими. */
+  function resetAccountContext() {
+    syncSeq++;
+    listSeq++;
+    newsletterSeq++;
+    draftsSeq++;
+    bulkSeq++;
+    accountMenuOpen = false;
+    activeFolderId = null;
+    messages = [];
+    selectedId = null;
+    selectedIds = new Set();
+    selectAllFolder = false;
+    folderTotal = 0;
+    folderUnread = 0;
+    nextCursor = null;
+    listLoading = false;
+    loadingMore = false;
+    listError = null;
+    newsletterView = null;
+    newsletterItems = [];
+    newsletterError = null;
+    newsletterLoading = false;
+    drafts = [];
+    draftsLoading = false;
+    draftsError = null;
+    draftsActionError = null;
+    bulkBusy = null;
+    bulkNotice = null;
+    bulkError = null;
+    bulkErrors = [];
+    confirmTrash = false;
+    confirmDeleteForever = false;
+    syncing = "idle";
+    syncProgress = null;
+    syncStatus = null;
+    syncError = null;
+    syncFailures = [];
+    syncMessageFailures = [];
+    syncFailedMessages = 0;
+    seenNotice = null;
+  }
+
+  /** Открывает папку активного аккаунта: текущую, если она ему принадлежит, иначе первую. */
+  async function loadAccountFolder(account: AccountView | null, keepId: number | null = null) {
     const folder =
       account?.mailboxes.find((m) => m.id === activeFolderId) ?? account?.mailboxes[0] ?? null;
     activeFolderId = folder?.id ?? null;
-    if (folder) {
-      if (folder.role === "drafts") {
-        messages = [];
-        selectedId = null;
-        folderTotal = 0;
-        folderUnread = 0;
-        void reloadDrafts();
-      } else {
-        await loadMessages(folder.id, keepId);
-      }
-      void reloadDrafts();
-    } else {
+    if (!folder) {
       messages = [];
       drafts = [];
       selectedId = null;
+      return;
     }
+    if (folder.role === "drafts") {
+      messages = [];
+      selectedId = null;
+      folderTotal = 0;
+      folderUnread = 0;
+      nextCursor = null;
+      listError = null;
+      void reloadDrafts();
+      return;
+    }
+    await loadMessages(folder.id, keepId);
+  }
+
+  function handleWindowClick(event: MouseEvent) {
+    if (
+      accountMenuOpen &&
+      accountSwitchEl &&
+      event.target instanceof Node &&
+      !accountSwitchEl.contains(event.target)
+    ) {
+      accountMenuOpen = false;
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && accountMenuOpen) accountMenuOpen = false;
+  }
+
+  function selectAccount(id: string) {
+    accountMenuOpen = false;
+    const nextId = switchAccountId(accounts, activeAccountId, id);
+    if (nextId === null || nextId === activeAccountId) return;
+    activeAccountId = nextId;
+    resetAccountContext();
+    const account = accounts.find((item) => item.id === nextId) ?? null;
+    void loadAccountFolder(account).catch((error) => (listError = describe(error)));
+  }
+
+  async function reloadAccounts(keepSelected = false) {
+    const previousAccountId = activeAccountId;
+    const keepId = keepSelected ? selectedId : null;
+    const loaded = await listAccounts();
+    accounts = loaded;
+    const nextAccountId = resolveActiveAccountId(loaded, activeAccountId);
+    const accountChanged = nextAccountId !== previousAccountId;
+    if (accountChanged) {
+      activeAccountId = nextAccountId;
+      resetAccountContext();
+    }
+    const account = loaded.find((a) => a.id === nextAccountId) ?? null;
+    await loadAccountFolder(account, accountChanged ? null : keepId);
+    void reloadDrafts();
   }
 
   function selectFolder(id: number) {
@@ -454,18 +600,21 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
       draftsError = null;
       return;
     }
+    const accountId = activeAccount.id;
     draftsLoading = true;
     draftsError = null;
     try {
-      const loaded = await listDrafts(activeAccount.id);
-      if (destroyed || seq !== draftsSeq) return;
+      const loaded = await listDrafts(accountId);
+      if (destroyed || seq !== draftsSeq || accountId !== activeAccountId) return;
       drafts = loaded;
     } catch (error) {
-      if (destroyed || seq !== draftsSeq) return;
+      if (destroyed || seq !== draftsSeq || accountId !== activeAccountId) return;
       drafts = [];
       draftsError = describe(error);
     } finally {
-      if (!destroyed && seq === draftsSeq) draftsLoading = false;
+      if (!destroyed && seq === draftsSeq && accountId === activeAccountId) {
+        draftsLoading = false;
+      }
     }
   }
 
@@ -498,6 +647,68 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
       if (destroyed) return;
       drafts = drafts.filter((draft) => draft.id !== id);
       await reloadAccounts(true).catch(() => undefined);
+    } catch (error) {
+      if (!destroyed) draftsActionError = describe(error);
+    } finally {
+      if (!destroyed) draftDeleteBusy = null;
+    }
+  }
+
+  async function resolveDraftById(id: string, confirmedSent: boolean) {
+    if (draftDeleteBusy !== null || !window.confirm(t("drafts.confirmResolution"))) return;
+    draftDeleteBusy = id;
+    draftsActionError = null;
+    try {
+      await resolveDraftSend(id, confirmedSent);
+      if (!destroyed) await reloadDrafts();
+    } catch (error) {
+      if (!destroyed) {
+        draftsActionError = describe(error);
+        await reloadDrafts();
+      }
+    } finally {
+      if (!destroyed) draftDeleteBusy = null;
+    }
+  }
+
+  async function recoverDraftById(id: string) {
+    if (draftDeleteBusy !== null) return;
+    draftDeleteBusy = id;
+    draftsActionError = null;
+    try {
+      const result = await recoverDraftSync(id);
+      if (!destroyed) {
+        await reloadDrafts();
+        if (result.kind !== "synced") draftsActionError = result.reason;
+      }
+    } catch (error) {
+      if (!destroyed) draftsActionError = describe(error);
+    } finally {
+      if (!destroyed) draftDeleteBusy = null;
+    }
+  }
+
+  async function resolveDraftAppendById(id: string) {
+    if (draftDeleteBusy !== null || !window.confirm(t("drafts.confirmNoServerCopyWarning"))) return;
+    draftDeleteBusy = id;
+    draftsActionError = null;
+    try {
+      await resolveDraftAppend(id);
+      if (!destroyed) await reloadDrafts();
+    } catch (error) {
+      if (!destroyed) draftsActionError = describe(error);
+    } finally {
+      if (!destroyed) draftDeleteBusy = null;
+    }
+  }
+
+  async function resolveDraftDeleteById(id: string) {
+    if (draftDeleteBusy !== null || !window.confirm(t("drafts.confirmServerCopyGoneWarning"))) return;
+    draftDeleteBusy = id;
+    draftsActionError = null;
+    try {
+      await resolveDraftDelete(id);
+      if (!destroyed) await reloadDrafts();
     } catch (error) {
       if (!destroyed) draftsActionError = describe(error);
     } finally {
@@ -540,6 +751,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   }
 
   async function runBulk(kind: BulkKind, explicitIds?: number[]) {
+    if (gmailReadOnly) {
+      bulkError = gmailDisabledReason;
+      return;
+    }
     if (!activeFolder || bulkBusy !== null || syncBusy) return;
     if (kind === "archive" && !archiveAvailable) {
       bulkError = t("bulk.noArchiveFolder");
@@ -552,7 +767,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     // Восстановление и удаление навсегда работают по списку писем, а не по
     // серверной выборке всей папки: передаём все загруженные, если выбран
     // режим «вся папка».
-    const trashOnly = kind === "restore" || kind === "deleteForever";
+    const trashOnly =
+      kind === "restore" ||
+      kind === "deleteForever" ||
+      (gmailWritable && (kind === "spam" || kind === "unread"));
     const wholeFolder =
       explicitIds === undefined && !trashOnly && bulkTarget(selectAllFolder, kind) === "folder";
     const ids =
@@ -564,7 +782,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
             .map((message) => message.id));
     if (kind !== "allSeen" && !wholeFolder && ids.length === 0) return;
     const folderId = activeFolder.id;
+    const accountId = activeAccountId;
     const seq = ++bulkSeq;
+    const stale = () =>
+      destroyed || seq !== bulkSeq || accountId !== activeAccountId;
     bulkBusy = kind;
     bulkNotice = null;
     bulkError = null;
@@ -577,7 +798,9 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
           ? await markMailboxSeen(folderId)
           : kind === "seen"
             ? await markMessagesSeen(folderId, ids)
-            : kind === "restore"
+            : kind === "unread"
+              ? await markMessagesUnread(folderId, ids)
+              : kind === "restore"
               ? await restoreFromTrash(folderId, ids)
               : kind === "deleteForever"
                 ? await deleteForever(folderId, ids)
@@ -591,32 +814,41 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
                       ids,
                       kind === "unarchive" ? "inbox" : kind,
                     );
-      if (destroyed || seq !== bulkSeq) return;
-      const seen = kind === "seen" || kind === "allSeen";
+      if (stale()) return;
+      const seen = kind === "seen" || kind === "allSeen" || kind === "unread";
       if (seen && result.processed === 0 && result.failed === 0) {
-        bulkNotice = t("bulk.seenAlreadyRead", { count: result.requested });
-      } else if (trashOnly) {
+        bulkNotice = t(
+          kind === "unread" ? "bulk.unreadAlready" : "bulk.seenAlreadyRead",
+          { count: result.requested },
+        );
+      } else if (trashOnly && kind === "restore") {
         const key =
-          kind === "restore"
-            ? result.failed > 0
-              ? "bulk.partialRestored"
-              : "bulk.doneRestored"
-            : result.failed > 0
-              ? "bulk.partialDeleted"
-              : "bulk.doneDeleted";
+          result.failed > 0 ? "bulk.partialRestored" : "bulk.doneRestored";
         let notice = t(key, {
           processed: result.processed,
           requested: result.requested,
           failed: result.failed,
         });
-        if (kind === "restore") {
-          const restored = (result as RestoreResult).restored;
-          const fallback = restored.filter((item) => item.fellBackToInbox).length;
-          if (fallback > 0) {
-            notice += `; ${t("bulk.restoredFallback", { count: fallback })}`;
-          }
+        const restored = (result as RestoreResult).restored;
+        const fallback = restored.filter((item) => item.fellBackToInbox).length;
+        if (fallback > 0) {
+          notice += `; ${t("bulk.restoredFallback", { count: fallback })}`;
         }
         bulkNotice = notice;
+      } else if (kind === "unread") {
+        const key = result.failed > 0 ? "bulk.partialUnread" : "bulk.doneUnread";
+        bulkNotice = t(key, {
+          processed: result.processed,
+          requested: result.requested,
+          failed: result.failed,
+        });
+      } else if (kind === "deleteForever") {
+        const key = result.failed > 0 ? "bulk.partialDeleted" : "bulk.doneDeleted";
+        bulkNotice = t(key, {
+          processed: result.processed,
+          requested: result.requested,
+          failed: result.failed,
+        });
       } else {
         const key = result.failed > 0 ? "bulk.partialMoved" : "bulk.doneMoved";
         bulkNotice = t(key, {
@@ -628,10 +860,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
       bulkErrors = result.errors;
       await reloadAccounts(true);
     } catch (error) {
-      if (destroyed || seq !== bulkSeq) return;
+      if (stale()) return;
       bulkError = describe(error);
     } finally {
-      if (!destroyed && seq === bulkSeq) bulkBusy = null;
+      if (!stale()) bulkBusy = null;
     }
   }
 
@@ -643,7 +875,8 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   }
 
   async function syncActive() {
-    if (!activeAccount || !activeFolder || syncBusy) return;
+    if (!activeAccount || !activeFolder || syncBusy || gmailPermissionMissing) return;
+    const seq = ++syncSeq;
     syncing = "folder";
     syncStatus = null;
     syncError = null;
@@ -652,9 +885,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     syncFailedMessages = 0;
     listError = null;
     const folderId = activeFolder.id;
+    const accountId = activeAccount.id;
     try {
-      const summary = await syncMailbox(activeAccount.id, folderId);
-      if (destroyed) return;
+      const summary = await syncMailbox(accountId, folderId);
+      if (destroyed || seq !== syncSeq || accountId !== activeAccountId) return;
       syncMessageFailures = summary.failures ?? [];
       syncFailedMessages = summary.failed ?? 0;
       syncStatus = `${t("app.syncFolderResult", {
@@ -664,15 +898,16 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
       })}${syncFailedMessages > 0 ? `; ${t("app.syncFailedMessages", { failed: syncFailedMessages })}` : ""}`;
       await reloadAccounts(true);
     } catch (error) {
-      if (destroyed) return;
+      if (destroyed || seq !== syncSeq || accountId !== activeAccountId) return;
       syncError = describe(error);
     } finally {
-      if (!destroyed) syncing = "idle";
+      if (!destroyed && seq === syncSeq) syncing = "idle";
     }
   }
 
   async function syncAll() {
-    if (!activeAccount || syncBusy) return;
+    if (!activeAccount || syncBusy || gmailPermissionMissing) return;
+    const seq = ++syncSeq;
     syncing = "account";
     syncStatus = null;
     syncError = null;
@@ -684,7 +919,7 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     const accountId = activeAccount.id;
     try {
       const result = await syncAccount(accountId);
-      if (destroyed) return;
+      if (destroyed || seq !== syncSeq || accountId !== activeAccountId) return;
       syncFailures = result.results.filter((folder) => !folder.ok);
       syncMessageFailures = result.results.flatMap((folder) => folder.summary?.failures ?? []);
       syncFailedMessages =
@@ -706,10 +941,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
             })}`;
       await reloadAccounts(true);
     } catch (error) {
-      if (destroyed) return;
+      if (destroyed || seq !== syncSeq || accountId !== activeAccountId) return;
       syncError = describe(error);
     } finally {
-      if (!destroyed) {
+      if (!destroyed && seq === syncSeq) {
         syncing = "idle";
         syncProgress = null;
       }
@@ -720,6 +955,7 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
    *  сервере, и только после успеха — локально. Повторные запросы для одного
    *  письма не отправляются, пока идёт предыдущий. */
   async function handleOpened(messageId: number) {
+    if (gmailReadOnly) return;
     const target = messages.find((message) => message.id === messageId);
     if (!target || !target.is_unread || seenPending.has(messageId)) return;
     seenPending.add(messageId);
@@ -854,9 +1090,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   });
 </script>
 
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
+
 <div
   class="app"
-  class:with-spike={spikeOpen}
   class:resizing={dragState !== null}
   style={`--sidebar-w: ${columns.sidebar}px; --list-w: ${columns.list}px;`}
 >
@@ -864,6 +1101,9 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">R</span>
       <span class="brand-name">RustMail</span>
+        {#if smtpTestProfile || draftRecoveryProfile}
+          <span class="smtp-test-badge" role="status">{draftRecoveryProfile ? "DRAFT RECOVERY TEST PROFILE" : "SMTP TEST PROFILE"}</span>
+      {/if}
     </div>
 
     <button
@@ -917,23 +1157,92 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
       {t("app.checkConnection")}
     </button>
 
-    <button class="probe" onclick={() => (spikeOpen = !spikeOpen)}>
-      {spikeOpen ? t("app.hideSpike") : t("app.showSpike")}
-    </button>
 
     <button class="probe" onclick={() => (accountsOpen = true)}>{t("app.accounts")}</button>
   </header>
 
   <aside class="sidebar" aria-label={t("app.folders")}>
     {#if activeAccount}
-      <div class="account">
-        <span class="avatar" aria-hidden="true">
-          {(activeAccount.displayName ?? activeAccount.email).slice(0, 1).toUpperCase()}
-        </span>
-        <span class="account-text">
-          <span class="account-name">{activeAccount.displayName ?? activeAccount.username}</span>
-          <span class="account-email">{activeAccount.email}</span>
-        </span>
+      <div class="account-switch" bind:this={accountSwitchEl}>
+        <button
+          type="button"
+          class="account account-trigger"
+          aria-haspopup="menu"
+          aria-expanded={accountMenuOpen}
+          aria-controls="account-switch-menu"
+          aria-label={t("app.switchAccountAria", { email: activeAccount.email })}
+          onclick={() => (accountMenuOpen = !accountMenuOpen)}
+        >
+          <span class="avatar" aria-hidden="true">
+            {accountDisplayName(activeAccount).slice(0, 1).toUpperCase()}
+          </span>
+          <span class="account-text">
+            <span class="account-name">{accountDisplayName(activeAccount)}</span>
+            <span class="account-email">{activeAccount.email}</span>
+          </span>
+          <svg
+            class="account-chevron"
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            aria-hidden="true"
+          >
+            <path
+              d="M2.5 4.2 L6 7.8 L9.5 4.2"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+        {#if accountMenuOpen}
+          <div
+            class="account-menu"
+            id="account-switch-menu"
+            role="menu"
+            aria-label={t("app.switchAccountListAria")}
+          >
+            {#each accounts as account (account.id)}
+              <button
+                type="button"
+                class="account-option"
+                class:active={account.id === activeAccount.id}
+                role="menuitemradio"
+                aria-checked={account.id === activeAccount.id}
+                onclick={() => selectAccount(account.id)}
+              >
+                <span class="avatar avatar-small" aria-hidden="true">
+                  {accountDisplayName(account).slice(0, 1).toUpperCase()}
+                </span>
+                <span class="account-text">
+                  <span class="account-name">{accountDisplayName(account)}</span>
+                  <span class="account-email">{account.email}</span>
+                  <span class="account-provider">{t(accountProviderKey(account))}</span>
+                </span>
+                {#if account.id === activeAccount.id}
+                  <svg
+                    class="account-check"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 14 14"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M2.5 7.5 L5.5 10.5 L11.5 3.5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
     {:else if !loadError}
       <p class="sidebar-note">{t("app.noAccounts")}</p>
@@ -1042,27 +1351,31 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
         <button
           class="probe"
           onclick={syncActive}
-          disabled={syncBusy}
-          title={t("app.refreshFolderTitle")}
+          disabled={syncBusy || gmailPermissionMissing}
+          title={gmailPermissionMissing ? gmailDisabledReason : t("app.refreshFolderTitle")}
         >
           {syncing === "folder" ? t("app.refreshingFolder") : t("app.refreshFolder")}
         </button>
         <button
           class="probe"
           onclick={syncAll}
-          disabled={syncBusy}
-          title={t("app.refreshAllTitle")}
+          disabled={syncBusy || gmailPermissionMissing}
+          title={gmailPermissionMissing ? gmailDisabledReason : t("app.refreshAllTitle")}
         >
           {syncing === "account" ? t("app.refreshingAll") : t("app.refreshAll")}
         </button>
         <button
           class="probe"
           onclick={() => void runBulk("allSeen")}
-          disabled={syncBusy || bulkActive || listLoading || messages.length === 0}
+          disabled={gmailReadOnly || syncBusy || bulkActive || listLoading || messages.length === 0}
+          title={gmailReadOnly ? gmailDisabledReason : undefined}
         >
           {bulkBusy === "allSeen" ? t("bulk.working") : t("bulk.markAllSeen")}
         </button>
       </div>
+      {#if gmailReadOnly}
+        <div class="bulk-hint" role="status">{gmailDisabledReason}</div>
+      {/if}
 
       {#if selectedCount > 0}
         <div class="bulk-bar" role="region" aria-label={t("bulk.selectionAria", { count: selectedCount })}>
@@ -1083,11 +1396,37 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
           <button
             class="probe"
             onclick={() => void runBulk("seen")}
-            disabled={bulkActive || syncBusy}
+            disabled={gmailReadOnly || bulkActive || syncBusy}
           >
             {bulkBusy === "seen" ? t("bulk.working") : t("bulk.markSeen")}
           </button>
+          {#if gmailWritable}
+            <button
+              class="probe"
+              onclick={() => void runBulk("unread")}
+              disabled={bulkActive || syncBusy}
+            >
+              {bulkBusy === "unread" ? t("bulk.working") : t("bulk.markUnread")}
+            </button>
+          {/if}
           {#if inTrashFolder}
+            <button
+              class="probe"
+              onclick={() => void runBulk("restore")}
+              disabled={gmailReadOnly || bulkActive || syncBusy}
+            >
+              {bulkBusy === "restore" ? t("bulk.working") : t("bulk.restore")}
+            </button>
+            {#if !isGmailAccount}
+              <button
+                class="probe danger"
+                onclick={() => (confirmDeleteForever = true)}
+                disabled={gmailReadOnly || bulkActive || syncBusy}
+              >
+                {bulkBusy === "deleteForever" ? t("bulk.working") : t("bulk.deleteForever")}
+              </button>
+            {/if}
+          {:else if inSpamFolder && gmailWritable}
             <button
               class="probe"
               onclick={() => void runBulk("restore")}
@@ -1095,20 +1434,13 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
             >
               {bulkBusy === "restore" ? t("bulk.working") : t("bulk.restore")}
             </button>
-            <button
-              class="probe danger"
-              onclick={() => (confirmDeleteForever = true)}
-              disabled={bulkActive || syncBusy}
-            >
-              {bulkBusy === "deleteForever" ? t("bulk.working") : t("bulk.deleteForever")}
-            </button>
           {:else}
             {#if archiveEligible}
               {#if archiveAvailable}
                 <button
                   class="probe"
                   onclick={() => void runBulk("archive")}
-                  disabled={bulkActive || syncBusy}
+                  disabled={gmailReadOnly || bulkActive || syncBusy}
                 >
                   {bulkBusy === "archive" ? t("bulk.archiving") : t("bulk.archive")}
                 </button>
@@ -1120,7 +1452,7 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
                 <button
                   class="probe"
                   onclick={() => void runBulk("unarchive")}
-                  disabled={bulkActive || syncBusy}
+                  disabled={gmailReadOnly || bulkActive || syncBusy}
                 >
                   {bulkBusy === "unarchive" ? t("bulk.unarchiving") : t("bulk.unarchive")}
                 </button>
@@ -1128,11 +1460,20 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
                 <span class="bulk-hint" role="status">{t("bulk.noInboxFolder")}</span>
               {/if}
             {/if}
+            {#if gmailSpamEligible}
+              <button
+                class="probe"
+                onclick={() => void runBulk("spam")}
+                disabled={bulkActive || syncBusy}
+              >
+                {bulkBusy === "spam" ? t("bulk.working") : t("bulk.spam")}
+              </button>
+            {/if}
             {#if hasTrashFolder}
               <button
                 class="probe"
                 onclick={() => (confirmTrash = true)}
-                disabled={bulkActive || syncBusy}
+                disabled={gmailReadOnly || bulkActive || syncBusy}
               >
                 {bulkBusy === "trash" ? t("bulk.working") : t("bulk.trash")}
               </button>
@@ -1253,6 +1594,10 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
           deletingId={draftDeleteBusy}
           onopen={openDraft}
           ondelete={(id) => void deleteDraftById(id)}
+          onresolve={(id, confirmedSent) => void resolveDraftById(id, confirmedSent)}
+          onrecover={(id) => void recoverDraftById(id)}
+          onresolveappend={(id) => void resolveDraftAppendById(id)}
+          onresolvedelete={(id) => void resolveDraftDeleteById(id)}
         />
       {:else if newsletterView}
         {#if newsletterLoading}
@@ -1329,29 +1674,44 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     <MessageViewer
       messageId={selectedId}
       onopened={handleOpened}
-      {archiveAvailable}
-      {archiveHint}
-      unarchiveAvailable={unarchiveState.available}
-      unarchiveHint={unarchiveState.missingHint ? t("bulk.noInboxFolder") : null}
+      archiveAvailable={archiveAvailable && !gmailReadOnly}
+      archiveHint={gmailReadOnly ? gmailDisabledReason : archiveHint}
+      unarchiveAvailable={unarchiveState.available && !gmailReadOnly}
+      unarchiveHint={gmailReadOnly ? gmailDisabledReason : unarchiveState.missingHint ? t("bulk.noInboxFolder") : null}
       unarchiveBusy={viewerActionBusy(bulkBusy, "unarchive")}
       onunarchive={
-        unarchiveState.eligible
+        unarchiveState.eligible && !gmailReadOnly
           ? () => {
               if (selectedId !== null) void runBulk("unarchive", [selectedId]);
             }
           : undefined
       }
       archiveBusy={viewerActionBusy(bulkBusy, "archive")}
-      onarchive={archiveEligible ? () => {
+      onarchive={archiveEligible && !gmailReadOnly ? () => {
         if (selectedId !== null) void runBulk("archive", [selectedId]);
       } : undefined}
-      deleteAvailable={deleteState.available}
-      deleteHint={deleteState.missingHint ? t("bulk.noTrashFolder") : null}
+      deleteAvailable={deleteState.available && !gmailReadOnly}
+      deleteHint={gmailReadOnly ? gmailDisabledReason : deleteState.missingHint ? t("bulk.noTrashFolder") : null}
       deleteBusy={viewerActionBusy(bulkBusy, "trash")}
-      ondelete={deleteState.eligible ? () => {
+      ondelete={deleteState.eligible && !gmailReadOnly ? () => {
         if (selectedId !== null) void runBulk("trash", [selectedId]);
       } : undefined}
-      onreply={openReplyComposer}
+      unreadAvailable={gmailWritable}
+      unreadBusy={viewerActionBusy(bulkBusy, "unread")}
+      onunread={gmailWritable ? () => {
+        if (selectedId !== null) void runBulk("unread", [selectedId]);
+      } : undefined}
+      spamAvailable={gmailSpamEligible}
+      spamBusy={viewerActionBusy(bulkBusy, "spam")}
+      onspam={gmailSpamEligible ? () => {
+        if (selectedId !== null) void runBulk("spam", [selectedId]);
+      } : undefined}
+      restoreAvailable={gmailWritable && (inTrashFolder || inSpamFolder)}
+      restoreBusy={viewerActionBusy(bulkBusy, "restore")}
+      onrestore={gmailWritable && (inTrashFolder || inSpamFolder) ? () => {
+        if (selectedId !== null) void runBulk("restore", [selectedId]);
+      } : undefined}
+      onreply={canReply ? openReplyComposer : undefined}
       accountId={activeAccountId}
       oneClickConfirm={privacy.one_click_confirm}
       autoLoadImages={privacy.auto_load_images}
@@ -1359,9 +1719,6 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     />
   {/if}
 
-  {#if spikeOpen}
-    <LinkSpike onclose={() => (spikeOpen = false)} />
-  {/if}
 
   {#if composeOpen}
     {#key composeSession}
@@ -1407,12 +1764,6 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     user-select: none;
   }
 
-  /* Спайк занимает отдельную строку: без явного размера этой строки почтовые панели
-     (они идут следом и получают свою высоту по содержимому) сжимали его до полоски. */
-  .app.with-spike {
-    grid-template-rows: 52px minmax(240px, 1.6fr) minmax(0, 1fr);
-  }
-
   .topbar {
     grid-column: 1 / -1;
     display: flex;
@@ -1445,6 +1796,16 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   .brand-name {
     font-weight: 600;
     letter-spacing: 0.01em;
+  }
+
+  .smtp-test-badge {
+    padding: 4px 7px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 700;
+    white-space: nowrap;
   }
 
   .compose-open {
@@ -1575,6 +1936,114 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .account-switch {
+    position: relative;
+    min-width: 0;
+  }
+
+  .account-trigger {
+    width: 100%;
+    min-height: 44px;
+    padding: 6px 8px;
+    margin-bottom: 6px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .account-trigger:hover {
+    background: var(--bg-hover);
+  }
+
+  .account-trigger:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .account-chevron {
+    flex: none;
+    margin-left: auto;
+    color: var(--text-dim);
+    transition: transform 120ms ease-out;
+  }
+
+  .account-trigger[aria-expanded="true"] .account-chevron {
+    transform: rotate(180deg);
+  }
+
+  .account-menu {
+    position: absolute;
+    z-index: 40;
+    top: calc(100% - 2px);
+    left: 0;
+    right: 0;
+    min-width: 210px;
+    max-height: 320px;
+    overflow-y: auto;
+    padding: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  }
+
+  .account-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 6px 8px;
+    background: transparent;
+    border: none;
+    border-radius: calc(var(--radius) - 2px);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .account-option:hover {
+    background: var(--bg-hover);
+  }
+
+  .account-option:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .account-option.active {
+    background: var(--bg-active);
+  }
+
+  .avatar-small {
+    width: 28px;
+    height: 28px;
+    font-size: 12px;
+  }
+
+  .account-provider {
+    margin-top: 2px;
+    color: var(--text-dim);
+    font-size: 11px;
+  }
+
+  .account-check {
+    flex: none;
+    margin-left: auto;
+    color: var(--accent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .account-chevron {
+      transition: none;
+    }
   }
 
   .sidebar-label {

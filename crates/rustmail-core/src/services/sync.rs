@@ -7,10 +7,11 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::adapters::files::BlobStore;
+use crate::adapters::files::{BlobRef, BlobStore};
 use crate::adapters::mime::{parse_message, NEWSLETTER_VERSION, SANITIZER_VERSION};
 use crate::adapters::sqlite::{
-    AccountRecord, AccountRepo, MailboxRepo, MessageRepo, NewAttachment, NewMailbox, NewMessage,
+    AccountRecord, AccountRepo, BlobRepo, MailboxRecord, MailboxRepo, MessageRepo, NewAttachment,
+    NewMailbox, NewMessage, StagedImapMessage,
 };
 use crate::domain::account::ImapSecurity;
 use crate::domain::mailbox::{resolve_archive_index, MailboxRole};
@@ -18,11 +19,15 @@ use crate::domain::message::{Address, Flags};
 use crate::domain::threading::thread_key;
 use crate::error::{CoreError, CoreResult};
 use crate::ports::imap::{
-    DeleteRequest, FetchFlagsRequest, FetchRequest, ImapCredentials, ImapEndpoint, ImapFetch,
-    ImapProbe, MoveRequest, StoreFlagsRequest, StoreSeenRequest,
+    DeleteRequest, FetchFlagsRequest, FetchOutcome, FetchRequest, ImapCredentials, ImapEndpoint,
+    ImapFetch, ImapProbe, MoveRequest, StoreFlagsRequest, StoreSeenRequest,
 };
 use crate::ports::SecretStore;
 use crate::services::notifications::{select_notifiable_keys, NewMailCandidate, NewMailNotifier};
+use crate::services::sync_backend::{backend_for, SyncBackend};
+
+const GMAIL_WRITE_UNSUPPORTED: &str =
+    "Gmail подключён только для чтения; изменение писем требует отдельного разрешения";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,7 +117,44 @@ pub struct SyncService {
     notifications: Option<Arc<NewMailNotifier>>,
 }
 
+pub(crate) async fn put_blob_published(
+    pool: &sqlx::SqlitePool,
+    store: &BlobStore,
+    data: Arc<Vec<u8>>,
+    now: i64,
+) -> CoreResult<BlobRef> {
+    let repo = BlobRepo::new(pool.clone());
+    let mut last_error = None;
+    for _ in 0..3 {
+        let store_for_put = store.clone();
+        let data_for_put = Arc::clone(&data);
+        let blob = tokio::task::spawn_blocking(move || store_for_put.put(&data_for_put))
+            .await
+            .map_err(|_| CoreError::Storage("задача записи блоба прервана".into()))??;
+        match repo
+            .register_published(store, &blob.sha256, blob.size as i64, now)
+            .await
+        {
+            Ok(()) => return Ok(blob),
+            Err(CoreError::BlobUnavailable(reason)) => last_error = Some(reason),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CoreError::BlobUnavailable(last_error.unwrap_or_default()))
+}
+
 impl SyncService {
+    async fn require_imap_account(&self, account_id: &str) -> CoreResult<()> {
+        let account = self
+            .accounts
+            .get(account_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound("аккаунт не найден".into()))?;
+        match backend_for(&account)? {
+            SyncBackend::Imap => Ok(()),
+            SyncBackend::GmailRest => Err(CoreError::Unsupported(GMAIL_WRITE_UNSUPPORTED)),
+        }
+    }
     pub fn new(
         probe: Arc<dyn ImapProbe>,
         fetcher: Arc<dyn ImapFetch>,
@@ -134,6 +176,236 @@ impl SyncService {
         }
     }
 
+    /// Новое поколение сначала собирается порциями в SQLite. Старое поколение
+    /// остаётся видимым до единственной транзакции замены вместе с курсором.
+    async fn sync_changed_generation(
+        &self,
+        account_id: &str,
+        mailbox: &MailboxRecord,
+        endpoint: ImapEndpoint,
+        credentials: ImapCredentials,
+        first: FetchOutcome,
+    ) -> CoreResult<SyncSummary> {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        self.messages.begin_imap_stage(mailbox.id, &run_id).await?;
+        let result = self
+            .prepare_changed_generation(account_id, mailbox, endpoint, credentials, first, &run_id)
+            .await;
+        if result.is_err() && self.messages.clear_imap_stage(&run_id).await.is_err() {
+            tracing::warn!(
+                mailbox_id = mailbox.id,
+                "не удалось очистить подготовку IMAP-папки"
+            );
+        }
+        result
+    }
+
+    async fn prepare_changed_generation(
+        &self,
+        account_id: &str,
+        mailbox: &MailboxRecord,
+        endpoint: ImapEndpoint,
+        credentials: ImapCredentials,
+        first: FetchOutcome,
+        run_id: &str,
+    ) -> CoreResult<SyncSummary> {
+        const BATCH: u32 = 16;
+        let new_validity = first.uid_validity;
+        let old_validity = mailbox
+            .uid_validity
+            .ok_or_else(|| CoreError::Integrity("нет прежнего поколения IMAP-папки".into()))?;
+        if first.uid_next == 0 {
+            return Err(CoreError::Protocol(
+                "сервер не сообщил UIDNEXT для смены UIDVALIDITY".into(),
+            ));
+        }
+        let snapshot_end = first.uid_next - 1;
+        let now = Utc::now().timestamp();
+        let mut fetched_count = 0usize;
+        let mut index = self
+            .fetcher
+            .fetch_uid_index(FetchFlagsRequest {
+                endpoint: endpoint.clone(),
+                credentials: credentials.clone(),
+                mailbox_remote_key: mailbox.remote_key.clone(),
+            })
+            .await?;
+        if index.uid_validity != new_validity
+            || index.uid_next < first.uid_next
+            || index.uids.contains(&0)
+        {
+            return Err(CoreError::Protocol(
+                "список UID нового поколения IMAP-папки некорректен".into(),
+            ));
+        }
+        index.uids.sort_unstable();
+        if index.uids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(CoreError::Protocol(
+                "сервер повторил UID в списке папки".into(),
+            ));
+        }
+        let known_uids: HashSet<u32> = index.uids.iter().copied().collect();
+        index
+            .uids
+            .retain(|uid| *uid > BATCH && *uid <= snapshot_end);
+        let mut ranges = vec![(1, BATCH.min(snapshot_end))];
+        ranges.extend(
+            index
+                .uids
+                .chunks(BATCH as usize)
+                .map(|chunk| (*chunk.first().unwrap(), *chunk.last().unwrap())),
+        );
+        let mut first_page = Some(first);
+        for (page_no, (start, end)) in ranges.into_iter().enumerate() {
+            let current = if page_no == 0 {
+                first_page.take().unwrap()
+            } else {
+                self.fetcher
+                    .fetch_since(FetchRequest {
+                        endpoint: endpoint.clone(),
+                        credentials: credentials.clone(),
+                        mailbox_remote_key: mailbox.remote_key.clone(),
+                        known_uid_validity: Some(new_validity),
+                        last_uid: None,
+                        reset_batch_size: BATCH,
+                        uid_range: Some((start, end)),
+                    })
+                    .await?
+            };
+            if current.uid_validity != new_validity
+                || current.skipped != 0
+                || !current.failures.is_empty()
+            {
+                return Err(CoreError::Protocol(
+                    "новое поколение IMAP-папки получено не полностью".into(),
+                ));
+            }
+            for fetched in &current.messages {
+                if !known_uids.contains(&fetched.uid) {
+                    continue;
+                }
+                if fetched.uid < start || fetched.uid > end {
+                    return Err(CoreError::Protocol(
+                        "сервер вернул UID вне запрошенной порции".into(),
+                    ));
+                }
+                fetched_count += 1;
+                let raw = Arc::new(fetched.raw.clone());
+                let raw_for_parse = Arc::clone(&raw);
+                let mut parsed = tokio::task::spawn_blocking(move || parse_message(&raw_for_parse))
+                    .await
+                    .map_err(|_| CoreError::Storage("задача разбора MIME прервана".into()))?
+                    .map_err(|_| {
+                        CoreError::Protocol(
+                            "не удалось разобрать MIME нового поколения IMAP-папки".into(),
+                        )
+                    })?;
+                let raw_blob =
+                    put_blob_published(&self.messages.pool(), &self.blobs, raw, now).await?;
+                let files = std::mem::take(&mut parsed.attachments);
+                let mut attachments = Vec::with_capacity(files.len());
+                for attachment in files {
+                    let size = attachment.data.len() as i64;
+                    let blob = put_blob_published(
+                        &self.messages.pool(),
+                        &self.blobs,
+                        Arc::new(attachment.data),
+                        now,
+                    )
+                    .await?;
+                    attachments.push(NewAttachment {
+                        part_path: attachment.part_path,
+                        filename: attachment.filename,
+                        mime: attachment.mime,
+                        size,
+                        content_id: attachment.content_id,
+                        is_inline: attachment.is_inline,
+                        blob_sha256: Some(blob.sha256),
+                    });
+                }
+                let flags = flags_from_server(&fetched.flags);
+                let message = NewMessage {
+                    account_id: account_id.to_string(),
+                    remote_uid: Some(i64::from(fetched.uid)),
+                    remote_id: None,
+                    uid_validity: Some(i64::from(new_validity)),
+                    rfc_message_id: parsed.message_id.clone(),
+                    thread_key: thread_key(
+                        &parsed.references,
+                        parsed.in_reply_to.as_deref(),
+                        &parsed.subject,
+                    ),
+                    subject: parsed.subject.clone(),
+                    from_addr: format_address(&parsed.from),
+                    to_addr: format_addresses(&parsed.to),
+                    cc_addr: format_addresses(&parsed.cc),
+                    sent_at: parsed.date_ts.unwrap_or(now),
+                    size: fetched.raw.len() as i64,
+                    flags: i64::from(flags.bits()),
+                    has_attachments: !attachments.is_empty() || parsed.has_attachments(),
+                    has_remote_content: parsed.has_remote_content,
+                    snippet: parsed.snippet.clone(),
+                    blob_sha256: Some(raw_blob.sha256),
+                    sanitizer_version: SANITIZER_VERSION,
+                    newsletter: parsed.newsletter,
+                    newsletter_version: NEWSLETTER_VERSION,
+                    created_at: now,
+                };
+                self.messages
+                    .stage_imap_message(
+                        run_id,
+                        mailbox.id,
+                        &StagedImapMessage {
+                            message,
+                            html_safe: parsed.html_safe,
+                            text_plain: parsed.text_plain,
+                            attachments,
+                            raw_blob_size: raw_blob.size as i64,
+                        },
+                    )
+                    .await?;
+            }
+        }
+        let (deleted, stored, total_count, unread_count) = self
+            .messages
+            .replace_imap_generation(
+                run_id,
+                account_id,
+                mailbox.id,
+                old_validity,
+                i64::from(new_validity),
+                i64::from(snapshot_end + 1),
+                (snapshot_end > 0).then_some(i64::from(snapshot_end)),
+                now,
+            )
+            .await?;
+        tracing::info!(
+            mailbox_id = mailbox.id,
+            old_validity,
+            new_validity,
+            fetched = fetched_count,
+            stored,
+            deleted,
+            "поколение IMAP-папки заменено"
+        );
+        Ok(SyncSummary {
+            mailbox_id: mailbox.id,
+            fetched: fetched_count,
+            stored,
+            duplicates: 0,
+            deleted,
+            skipped_malformed: 0,
+            failed: 0,
+            failures: Vec::new(),
+            new_inbox_keys: Vec::new(),
+            uid_validity: new_validity,
+            uid_next: snapshot_end + 1,
+            flags_updated: 0,
+            total_count,
+            unread_count,
+        })
+    }
+
     /// Подключает отправку уведомлений о новых входящих письмах для
     /// синхронизации, запущенной фоном или по IMAP IDLE.
     pub fn with_notifications(mut self, notifier: Arc<NewMailNotifier>) -> Self {
@@ -145,6 +417,11 @@ impl SyncService {
         &self,
         account: &AccountRecord,
     ) -> CoreResult<(ImapEndpoint, ImapCredentials)> {
+        if backend_for(account)? != SyncBackend::Imap {
+            return Err(CoreError::Unsupported(
+                "аккаунт использует Gmail REST, а не IMAP",
+            ));
+        }
         if account.imap_host.is_none() || account.imap_port.is_none() {
             return Err(CoreError::Invalid("у аккаунта не задан IMAP-сервер".into()));
         }
@@ -160,9 +437,10 @@ impl SyncService {
                 .and_then(ImapSecurity::parse)
                 .ok_or_else(|| CoreError::Invalid("неизвестный режим соединения".into()))?,
         };
+        let secret_ref = account.password_secret_ref()?;
         let password = self
             .secrets
-            .get(&account.secret_ref)?
+            .get(secret_ref)?
             .ok_or_else(|| CoreError::Secret("секрет аккаунта не найден".into()))?;
         Ok((
             endpoint,
@@ -201,6 +479,8 @@ impl SyncService {
                 mailbox_remote_key: mailbox.remote_key.clone(),
                 known_uid_validity,
                 last_uid,
+                reset_batch_size: 16,
+                uid_range: None,
             })
             .await?;
 
@@ -212,10 +492,12 @@ impl SyncService {
 
         let validity_changed =
             known_uid_validity.is_some_and(|known| known != outcome.uid_validity);
-        let mut deleted = 0usize;
         if validity_changed {
-            deleted = self.messages.delete_by_mailbox(mailbox_id).await?;
+            return self
+                .sync_changed_generation(account_id, &mailbox, endpoint, credentials, outcome)
+                .await;
         }
+        let deleted = 0usize;
 
         let now = Utc::now().timestamp();
         let is_inbox = mailbox.role == MailboxRole::Inbox.as_str();
@@ -257,7 +539,7 @@ impl SyncService {
             let flags = flags_from_server(&fetched.flags);
             if let Some(existing) = self
                 .messages
-                .find_by_remote_uid(account_id, uid_validity_i64, fetched.uid as i64)
+                .find_by_remote_uid(account_id, mailbox_id, uid_validity_i64, fetched.uid as i64)
                 .await?
             {
                 duplicates += 1;
@@ -296,10 +578,10 @@ impl SyncService {
                 let started = Instant::now();
                 let blobs = self.blobs.clone();
                 let raw_for_blob = Arc::clone(&raw);
+                let pool = self.messages.pool();
                 // Запись блоба — блокирующий файловый I/O: тоже вне воркеров.
-                let result = tokio::task::spawn_blocking(move || blobs.put(&raw_for_blob))
-                    .await
-                    .map_err(|_| CoreError::Storage("задача записи блоба прервана".into()))??;
+                // Публикация проверяет файл и снимает возможное намерение GC.
+                let result = put_blob_published(&pool, &blobs, raw_for_blob, now).await?;
                 blob_ms += started.elapsed().as_millis();
                 result
             };
@@ -309,48 +591,42 @@ impl SyncService {
             // обновляем UID вместо создания дубликата.
             if let Some(existing) = self
                 .messages
-                .find_by_blob_sha(account_id, &raw_blob.sha256)
+                .find_relocatable_imap_by_blob(account_id, mailbox_id, &raw_blob.sha256)
                 .await?
             {
-                let labels = self.messages.labels_for_message(existing.id).await?;
-                if labels == vec![mailbox_id] && existing.remote_uid != Some(fetched.uid as i64) {
-                    self.messages
-                        .update_remote_location(
-                            existing.id,
-                            fetched.uid as i64,
-                            uid_validity_i64,
-                            flags.bits() as i64,
-                        )
-                        .await?;
-                    duplicates += 1;
-                    continue;
-                }
+                self.messages
+                    .update_remote_location(
+                        existing.id,
+                        mailbox_id,
+                        fetched.uid as i64,
+                        uid_validity_i64,
+                        flags.bits() as i64,
+                    )
+                    .await?;
+                duplicates += 1;
+                continue;
             }
             let attachments = {
                 let started = Instant::now();
                 let blobs = self.blobs.clone();
                 let files = std::mem::take(&mut parsed.attachments);
-                let result =
-                    tokio::task::spawn_blocking(move || -> CoreResult<Vec<NewAttachment>> {
-                        let mut attachments = Vec::with_capacity(files.len());
-                        for attachment in &files {
-                            let blob = blobs.put(&attachment.data)?;
-                            attachments.push(NewAttachment {
-                                part_path: attachment.part_path.clone(),
-                                filename: attachment.filename.clone(),
-                                mime: attachment.mime.clone(),
-                                size: attachment.data.len() as i64,
-                                content_id: attachment.content_id.clone(),
-                                is_inline: attachment.is_inline,
-                                blob_sha256: Some(blob.sha256),
-                            });
-                        }
-                        Ok(attachments)
-                    })
-                    .await
-                    .map_err(|_| CoreError::Storage("задача записи вложений прервана".into()))??;
+                let pool = self.messages.pool();
+                let mut attachments = Vec::with_capacity(files.len());
+                for attachment in &files {
+                    let data = Arc::new(attachment.data.clone());
+                    let blob = put_blob_published(&pool, &blobs, data, now).await?;
+                    attachments.push(NewAttachment {
+                        part_path: attachment.part_path.clone(),
+                        filename: attachment.filename.clone(),
+                        mime: attachment.mime.clone(),
+                        size: attachment.data.len() as i64,
+                        content_id: attachment.content_id.clone(),
+                        is_inline: attachment.is_inline,
+                        blob_sha256: Some(blob.sha256),
+                    });
+                }
                 blob_ms += started.elapsed().as_millis();
-                result
+                attachments
             };
 
             let new_message = NewMessage {
@@ -384,7 +660,7 @@ impl SyncService {
             let store_started = Instant::now();
             let record = self
                 .messages
-                .create_with_blob(&new_message, Some(raw_blob.size as i64))
+                .create_imap_with_blob(&new_message, Some(raw_blob.size as i64), mailbox_id)
                 .await?;
             self.messages
                 .upsert_body(
@@ -398,7 +674,6 @@ impl SyncService {
                     .replace_attachments(record.id, &attachments)
                     .await?;
             }
-            self.messages.add_label(record.id, mailbox_id).await?;
             stored += 1;
             if is_inbox && incremental {
                 notification_candidates.push(NewMailCandidate {
@@ -432,7 +707,7 @@ impl SyncService {
             .saturating_sub(blob_ms) as u64;
 
         // last_uid — наибольший UID, обработанный для текущего UIDVALIDITY.
-        // При смене UIDVALIDITY старые письма удалены, отсчёт начинается заново.
+        // Смена UIDVALIDITY обрабатывается отдельной транзакционной веткой.
         // Если среди писем есть неудачные, курсор останавливается перед первым
         // таким UID (или не двигается вовсе, если UID неизвестен): проблемное
         // письмо будет запрошено повторно, уже сохранённые пропустятся.
@@ -478,7 +753,7 @@ impl SyncService {
             Ok(remote) if !remote.is_empty() => {
                 let local = self
                     .messages
-                    .list_for_flag_sync(account_id, uid_validity_i64)
+                    .list_for_flag_sync(account_id, mailbox_id, uid_validity_i64)
                     .await?;
                 let by_uid: HashMap<i64, (i64, i64)> = local
                     .into_iter()
@@ -749,34 +1024,33 @@ impl SyncService {
             .get(message_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("письмо не найдено".into()))?;
+        self.require_imap_account(&message.account_id).await?;
         let current = Flags::from_bits_truncate(message.flags as u32);
         if current.contains(Flags::SEEN) {
             return Ok(false);
         }
-        let uid = message
-            .remote_uid
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|v| *v > 0)
+        let location = self
+            .messages
+            .imap_location(message_id)
+            .await?
+            .ok_or_else(|| {
+                CoreError::Invalid("IMAP-расположение письма неизвестно; обновите папку".into())
+            })?;
+        let uid = u32::try_from(location.uid)
+            .ok()
+            .filter(|value| *value > 0)
             .ok_or_else(|| CoreError::Invalid("у письма нет IMAP UID".into()))?;
-        let validity = message
-            .uid_validity
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| CoreError::Invalid("у письма нет UIDVALIDITY".into()))?;
-        let labels = self.messages.mailbox_ids_for_message(message_id).await?;
-        let mut target_mailbox = None;
-        for mailbox_id in labels {
-            if let Some(mailbox) = self.mailboxes.get(mailbox_id).await? {
-                if mailbox.account_id == message.account_id
-                    && mailbox.uid_validity == Some(validity as i64)
-                {
-                    target_mailbox = Some(mailbox);
-                    break;
-                }
-            }
-        }
-        let mailbox = target_mailbox.ok_or_else(|| {
-            CoreError::NotFound("папка письма для установки флага не найдена".into())
-        })?;
+        let mailbox = self
+            .mailboxes
+            .get(location.mailbox_id)
+            .await?
+            .filter(|mailbox| {
+                mailbox.account_id == message.account_id
+                    && mailbox.uid_validity == Some(location.uid_validity)
+            })
+            .ok_or_else(|| {
+                CoreError::NotFound("папка письма для установки флага не найдена".into())
+            })?;
         let account = self
             .accounts
             .get(&message.account_id)
@@ -797,9 +1071,10 @@ impl SyncService {
                 .and_then(ImapSecurity::parse)
                 .ok_or_else(|| CoreError::Invalid("неизвестный режим соединения".into()))?,
         };
+        let secret_ref = account.password_secret_ref()?;
         let password = self
             .secrets
-            .get(&account.secret_ref)?
+            .get(secret_ref)?
             .ok_or_else(|| CoreError::Secret("секрет аккаунта не найден".into()))?;
         self.fetcher
             .mark_seen(StoreSeenRequest {
@@ -837,6 +1112,9 @@ impl SyncService {
             .get(account_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("аккаунт не найден".into()))?;
+        if backend_for(&account)? != SyncBackend::Imap {
+            return Err(CoreError::Unsupported(GMAIL_WRITE_UNSUPPORTED));
+        }
         if account.imap_host.is_none() || account.imap_port.is_none() {
             return Err(CoreError::Invalid("у аккаунта не задан IMAP-сервер".into()));
         }
@@ -852,9 +1130,10 @@ impl SyncService {
                 .and_then(ImapSecurity::parse)
                 .ok_or_else(|| CoreError::Invalid("неизвестный режим соединения".into()))?,
         };
+        let secret_ref = account.password_secret_ref()?;
         let password = self
             .secrets
-            .get(&account.secret_ref)?
+            .get(secret_ref)?
             .ok_or_else(|| CoreError::Secret("секрет аккаунта не найден".into()))?;
         Ok((
             endpoint,
@@ -878,6 +1157,7 @@ impl SyncService {
             .get(mailbox_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("папка не найдена".into()))?;
+        self.require_imap_account(&mailbox.account_id).await?;
         let mut errors = Vec::new();
         let mut eligible: Vec<(i64, i64, u32, i64)> = Vec::new();
         let mut seen_ids = HashSet::new();
@@ -897,15 +1177,19 @@ impl SyncService {
                 errors.push(format!("письмо {message_id} не из выбранной папки"));
                 continue;
             }
-            let Some(uid) = message
-                .remote_uid
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|v| *v > 0)
-            else {
+            let Some(location) = self.messages.imap_location(*message_id).await? else {
+                errors.push("IMAP-расположение письма неизвестно; обновите папку".into());
+                continue;
+            };
+            if location.mailbox_id != mailbox_id {
+                errors.push("IMAP-расположение письма относится к другой папке".into());
+                continue;
+            }
+            let Ok(uid) = u32::try_from(location.uid) else {
                 errors.push("у письма нет IMAP UID".into());
                 continue;
             };
-            if message.uid_validity != mailbox.uid_validity {
+            if Some(location.uid_validity) != mailbox.uid_validity {
                 errors.push("UIDVALIDITY папки изменился, обновите папку".into());
                 continue;
             }
@@ -974,6 +1258,12 @@ impl SyncService {
     /// Помечает прочитанными все письма папки. `requested` — число писем
     /// папки с IMAP UID, `processed` — сколько из них реально получили флаг.
     pub async fn mark_mailbox_seen(&self, mailbox_id: i64) -> CoreResult<BulkResult> {
+        let mailbox = self
+            .mailboxes
+            .get(mailbox_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound("папка не найдена".into()))?;
+        self.require_imap_account(&mailbox.account_id).await?;
         let messages = self.messages.list_all_by_mailbox(mailbox_id).await?;
         let ids: Vec<i64> = messages
             .iter()
@@ -1002,6 +1292,7 @@ impl SyncService {
             .get(mailbox_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("папка не найдена".into()))?;
+        self.require_imap_account(&mailbox.account_id).await?;
         let account_mailboxes = self.mailboxes.list_by_account(&mailbox.account_id).await?;
         let target_index = if target_role == "archive" {
             let roles: Vec<MailboxRole> = account_mailboxes
@@ -1041,7 +1332,7 @@ impl SyncService {
                 continue;
             }
             unique_count += 1;
-            let Some(message) = self.messages.get(*message_id).await? else {
+            let Some(_) = self.messages.get(*message_id).await? else {
                 errors.push(format!("письмо {message_id} не найдено"));
                 continue;
             };
@@ -1050,15 +1341,19 @@ impl SyncService {
                 errors.push(format!("письмо {message_id} не из выбранной папки"));
                 continue;
             }
-            let Some(uid) = message
-                .remote_uid
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|v| *v > 0)
-            else {
+            let Some(location) = self.messages.imap_location(*message_id).await? else {
+                errors.push("IMAP-расположение письма неизвестно; обновите папку".into());
+                continue;
+            };
+            if location.mailbox_id != mailbox_id {
+                errors.push("IMAP-расположение письма относится к другой папке".into());
+                continue;
+            }
+            let Ok(uid) = u32::try_from(location.uid) else {
                 errors.push("у письма нет IMAP UID".into());
                 continue;
             };
-            if message.uid_validity != mailbox.uid_validity {
+            if Some(location.uid_validity) != mailbox.uid_validity {
                 errors.push("UIDVALIDITY папки изменился, обновите папку".into());
                 continue;
             }
@@ -1093,6 +1388,7 @@ impl SyncService {
             {
                 Ok(()) => {
                     for (message_id, _) in chunk {
+                        self.messages.clear_imap_location(*message_id).await?;
                         self.messages.remove_label(*message_id, mailbox_id).await?;
                         self.messages.add_label(*message_id, target.id).await?;
                     }
@@ -1134,6 +1430,12 @@ impl SyncService {
         mailbox_id: i64,
         target_role: &str,
     ) -> CoreResult<BulkResult> {
+        let mailbox = self
+            .mailboxes
+            .get(mailbox_id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound("папка не найдена".into()))?;
+        self.require_imap_account(&mailbox.account_id).await?;
         let messages = self.messages.list_all_by_mailbox(mailbox_id).await?;
         let ids: Vec<i64> = messages
             .iter()
@@ -1181,6 +1483,7 @@ impl SyncService {
             .get(mailbox_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("папка не найдена".into()))?;
+        self.require_imap_account(&trash.account_id).await?;
         if trash.role != "trash" {
             return Err(CoreError::Invalid(
                 "действие доступно только для корзины".into(),
@@ -1210,15 +1513,19 @@ impl SyncService {
                 errors.push(format!("письмо {message_id} не из выбранной папки"));
                 continue;
             }
-            let Some(uid) = message
-                .remote_uid
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|v| *v > 0)
-            else {
+            let Some(location) = self.messages.imap_location(*message_id).await? else {
+                errors.push("IMAP-расположение письма неизвестно; обновите папку".into());
+                continue;
+            };
+            if location.mailbox_id != mailbox_id {
+                errors.push("IMAP-расположение письма относится к другой папке".into());
+                continue;
+            }
+            let Ok(uid) = u32::try_from(location.uid) else {
                 errors.push("у письма нет IMAP UID".into());
                 continue;
             };
-            if message.uid_validity != trash.uid_validity {
+            if Some(location.uid_validity) != trash.uid_validity {
                 errors.push("UIDVALIDITY папки изменился, обновите папку".into());
                 continue;
             }
@@ -1318,6 +1625,7 @@ impl SyncService {
                         match &action {
                             RestoreOrDelete::Restore => {
                                 let dest = dest.unwrap_or(inbox.id);
+                                self.messages.clear_imap_location(*message_id).await?;
                                 origin_map.insert(*message_id, Some(dest));
                                 if dest == inbox.id {
                                     fell_back_to_inbox = true;
@@ -1454,7 +1762,7 @@ fn flags_from_server(flags: &[String]) -> Flags {
     result
 }
 
-fn format_address(address: &Address) -> String {
+pub(crate) fn format_address(address: &Address) -> String {
     if address.email.is_empty() {
         return address.name.clone().unwrap_or_default();
     }
@@ -1464,7 +1772,7 @@ fn format_address(address: &Address) -> String {
     }
 }
 
-fn format_addresses(addresses: &[Address]) -> String {
+pub(crate) fn format_addresses(addresses: &[Address]) -> String {
     addresses
         .iter()
         .map(format_address)

@@ -36,7 +36,7 @@
   } from "../api";
   import { DraftAutosave, type AutosaveStatus } from "../draftAutosave";
   import { t } from "../i18n";
-  import { accountCanSend, hasBodyContent, toOutgoingInput } from "../mailSend";
+  import { accountCanSend, canAttemptSend, gmailCanWrite, hasBodyContent, toOutgoingInput } from "../mailSend";
   import type { AccountView, DraftAttachmentView, DraftContentInput, SentCopy } from "../types";
   import BodyEditor from "./BodyEditor.svelte";
 
@@ -45,7 +45,7 @@
   type SendState =
     | { kind: "idle" }
     | { kind: "sending" }
-    | { kind: "sent"; copy: SentCopy }
+    | { kind: "sent"; copy: SentCopy; cleanupPending: boolean }
     | { kind: "indeterminate"; detail: string }
     | { kind: "error"; text: string };
 
@@ -195,6 +195,7 @@
 
   /** Устойчивый ID активного черновика (null — ещё не сохранён). */
   let currentDraftId = $state<string | null>(untrack(() => draftId));
+  let currentRevision: number | null = null;
   /** Готовность к автосохранению: после восстановления полей из БД. */
   let ready = $state(untrack(() => draftId) === null);
   let lastScheduled = "";
@@ -220,16 +221,41 @@
     clearSyncTimer();
     syncTimer = setTimeout(() => {
       syncTimer = null;
-      void runServerSync(id);
+      const previous = serverSyncTask;
+      const task = (async () => {
+        if (previous) await previous;
+        await runServerSync(id);
+      })();
+      serverSyncTask = task;
+      void task.finally(() => {
+        if (serverSyncTask === task) serverSyncTask = null;
+      });
     }, 1500);
+  }
+
+  let serverSyncTask: Promise<void> | null = null;
+
+  async function refreshCurrentRevisionIfUnchanged(id: string) {
+    if (currentDraftId !== id || autosave.hasUnsaved) return;
+    const latest = await getDraft(id);
+    if (latest.sendState !== "active") return;
+    const local = currentSnapshot();
+    const persisted = { accountId: latest.accountId, content: draftToContentInput(draftFromDraftView(latest)) };
+    if (local && JSON.stringify(local) === JSON.stringify(persisted)) {
+      currentRevision = latest.contentRevision;
+    }
   }
 
   async function runServerSync(id: string) {
     if (currentDraftId !== id || sendState.kind === "sent") return;
+    const account = accounts.find((item) => item.id === draft.accountId) ?? null;
+    // Gmail без подтверждённого gmail.modify синхронизировать черновик не может.
+    if (account?.backend === "gmail_rest" && !gmailCanWrite(account)) return;
     try {
       const state = await syncDraft(id);
       if (currentDraftId !== id) return;
       syncError = state.kind === "synced" ? null : state.reason;
+      await refreshCurrentRevisionIfUnchanged(id);
     } catch (error) {
       if (currentDraftId === id) syncError = errorText(error);
     }
@@ -240,7 +266,8 @@
     if (!snapshot.accountId) {
       throw new Error(t("compose.accountMissing"));
     }
-    const saved = await saveDraft(snapshot.accountId, currentDraftId, snapshot.content);
+    const saved = await saveDraft(snapshot.accountId, currentDraftId, snapshot.content, currentRevision);
+    currentRevision = saved.contentRevision;
     if (currentDraftId === null) {
       currentDraftId = saved.id;
     }
@@ -255,7 +282,7 @@
 
   /** Ставит текущее состояние в очередь сохранения, если оно изменилось. */
   function syncSnapshotNow(): void {
-    if (sendState.kind === "sent" || sending) return;
+    if (sendState.kind === "sent" || sendState.kind === "indeterminate" || sending) return;
     const snapshot = currentSnapshot();
     if (!snapshot) return;
     const serialized = JSON.stringify(snapshot);
@@ -375,6 +402,10 @@
    */
   async function requestClose() {
     if (sending) return;
+    if (sendState.kind === "indeterminate") {
+      closeComposer();
+      return;
+    }
     if (sendState.kind === "sent") {
       closeComposer();
       return;
@@ -428,7 +459,7 @@
    */
   async function attemptSend(event: SubmitEvent) {
     event.preventDefault();
-    if (sending || sendState.kind === "sent") return;
+    if (!canAttemptSend(sendState.kind)) return;
     commitAll();
     attemptedSend = true;
     sendState = { kind: "idle" };
@@ -443,12 +474,18 @@
       return;
     }
     if (!selectedAccount || !accountCanSend(selectedAccount)) {
-      sendNotice = t("compose.smtpMissing", { email: selectedAccount?.email ?? "" });
+      sendNotice =
+        selectedAccount?.backend === "gmail_rest"
+          ? t("compose.gmailScopeMissing", { email: selectedAccount.email })
+          : t("compose.smtpMissing", { email: selectedAccount?.email ?? "" });
       return;
     }
     sendNotice = null;
     // Перед отправкой фиксируем последнее состояние черновика.
     syncSnapshotNow();
+    sendState = { kind: "sending" };
+    clearSyncTimer();
+    if (serverSyncTask) await serverSyncTask;
     const flushed = await autosave.flush();
     if (!flushed.ok) {
       sendState = {
@@ -457,7 +494,7 @@
       };
       return;
     }
-    sendState = { kind: "sending" };
+    clearSyncTimer();
     const sendDraftId = currentDraftId;
     try {
       const report = await sendMessage(
@@ -470,12 +507,26 @@
         currentDraftId = null;
         attachments = [];
         ondraftchange?.(null);
-        sendState = { kind: "sent", copy: report.copy };
+        let cleanupPending = false;
+        if (sendDraftId && selectedAccount.backend !== "gmail_rest") {
+          try {
+            const remaining = await getDraft(sendDraftId);
+            cleanupPending = remaining.sendState === "sent_pending_cleanup" || remaining.sendState === "sending";
+          } catch (error) {
+            // Only an explicit not-found proves that cleanup removed the row.
+            cleanupPending = !(
+              typeof error === "object" && error !== null &&
+              "code" in error && error.code === "not_found"
+            );
+          }
+        }
+        sendState = { kind: "sent", copy: report.copy, cleanupPending };
       } else {
         sendState = { kind: "indeterminate", detail: report.detail };
       }
     } catch (error) {
       sendState = { kind: "error", text: errorText(error) };
+      if (sendDraftId) await refreshCurrentRevisionIfUnchanged(sendDraftId).catch(() => undefined);
     }
   }
 
@@ -490,7 +541,7 @@
 
   $effect(() => {
     if (!ready || loadError !== null) return;
-    if (sending || sendState.kind === "sent") return;
+    if (sending || sendState.kind === "sent" || sendState.kind === "indeterminate") return;
     syncSnapshotNow();
   });
 
@@ -500,6 +551,7 @@
       void (async () => {
         try {
           const view = await getDraft(draftId);
+          currentRevision = view.contentRevision;
           draft = draftFromDraftView(view);
           currentDraftId = view.id;
           showCc = view.cc.length > 0;
@@ -558,7 +610,7 @@
     </header>
 
     <form class="form" onsubmit={attemptSend} novalidate>
-      <div class="rows">
+      <div class="rows" inert={sendState.kind === "indeterminate"}>
         <div class="row">
           <label class="label" for="compose-from">{t("compose.from")}</label>
           <div class="control">
@@ -865,6 +917,9 @@
                 ? t("compose.sentCopyNoFolder")
                 : t("compose.sentCopyFailed", { reason: sendState.copy.reason })}
           </p>
+          {#if sendState.cleanupPending}
+            <p class="send-detail">{t("compose.draftCleanupPending")}</p>
+          {/if}
           <div class="send-outcome-actions">
             <button type="button" class="primary" onclick={onclose}>
               {t("compose.sentClose")}
@@ -875,7 +930,12 @@
         <div class="send-outcome warn" role="alert">
           <p>{t("compose.indeterminateTitle")}</p>
           <p class="send-detail">{t("compose.indeterminate")}</p>
-          <p class="send-detail technical">{sendState.detail}</p>
+          <p class="send-detail">{sendState.detail}</p>
+          <div class="send-outcome-actions">
+            <button type="button" class="ghost" onclick={onclose}>
+              {t("compose.indeterminateAcknowledged")}
+            </button>
+          </div>
         </div>
       {:else if sendState.kind === "error"}
         <p class="send-notice" role="alert">{sendState.text}</p>
@@ -942,7 +1002,7 @@
           <button type="button" class="ghost" onclick={requestClose}>
             {t("compose.close")}
           </button>
-          {#if currentDraftId !== null && !sending && sendState.kind !== "sent"}
+          {#if currentDraftId !== null && !sending && sendState.kind !== "sent" && sendState.kind !== "indeterminate"}
             <button
               type="button"
               class="ghost danger-text"
@@ -962,8 +1022,7 @@
             confirmDeleteDraft ||
             deletingDraft ||
             loadError !== null ||
-            sending ||
-            sendState.kind === "sent"
+            !canAttemptSend(sendState.kind)
           }
         >
           {sending ? t("compose.sending") : t("compose.send")}
@@ -1222,11 +1281,6 @@
     color: var(--text-muted);
     font-size: 12.5px;
     overflow-wrap: anywhere;
-  }
-
-  .send-detail.technical {
-    font-family: ui-monospace, monospace;
-    font-size: 11.5px;
   }
 
   .send-outcome-actions {

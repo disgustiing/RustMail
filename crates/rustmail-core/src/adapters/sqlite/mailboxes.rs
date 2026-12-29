@@ -209,6 +209,17 @@ impl MailboxRepo {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Отмечает завершённый обход Gmail-метки, не затрагивая IMAP-курсоры.
+    pub async fn mark_gmail_list_synced(&self, mailbox_id: i64, at: i64) -> CoreResult<()> {
+        sqlx::query("UPDATE mailboxes SET last_sync_at = ?2 WHERE id = ?1")
+            .bind(mailbox_id)
+            .bind(at)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| map_db_error("фиксация обхода метки Gmail", err))?;
+        Ok(())
+    }
+
     /// Обновляет IMAP-курсоры папки (Gmail-метки их не используют).
     #[allow(clippy::too_many_arguments)]
     pub async fn update_sync_state(

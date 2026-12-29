@@ -47,6 +47,15 @@
     deleteAvailable = false,
     deleteHint = null,
     deleteBusy = false,
+    onunread,
+    unreadAvailable = false,
+    unreadBusy = false,
+    onspam,
+    spamAvailable = false,
+    spamBusy = false,
+    onrestore,
+    restoreAvailable = false,
+    restoreBusy = false,
     onreply,
     onbrowse,
     accountId = null,
@@ -80,6 +89,15 @@
     deleteAvailable?: boolean;
     deleteHint?: string | null;
     deleteBusy?: boolean;
+    onunread?: () => void;
+    unreadAvailable?: boolean;
+    unreadBusy?: boolean;
+    onspam?: () => void;
+    spamAvailable?: boolean;
+    spamBusy?: boolean;
+    onrestore?: () => void;
+    restoreAvailable?: boolean;
+    restoreBusy?: boolean;
   } = $props();
 
   type LoadState =
@@ -548,7 +566,7 @@
               {t("viewer.forward")}
             </button>
           </div>
-          {#if (archiveAvailable && onarchive) || (deleteAvailable && ondelete)}
+          {#if (archiveAvailable && onarchive) || (deleteAvailable && ondelete) || (unreadAvailable && onunread) || (spamAvailable && onspam) || (restoreAvailable && onrestore)}
             <div class="action-row">
               {#if archiveAvailable && onarchive}
                 <button
@@ -558,6 +576,36 @@
                   onclick={onarchive}
                 >
                   {archiveBusy ? t("bulk.archiving") : t("bulk.archive")}
+                </button>
+              {/if}
+              {#if unreadAvailable && onunread}
+                <button
+                  type="button"
+                  class="archive-button"
+                  disabled={unreadBusy}
+                  onclick={onunread}
+                >
+                  {unreadBusy ? t("bulk.working") : t("bulk.markUnread")}
+                </button>
+              {/if}
+              {#if spamAvailable && onspam}
+                <button
+                  type="button"
+                  class="archive-button"
+                  disabled={spamBusy}
+                  onclick={onspam}
+                >
+                  {spamBusy ? t("bulk.working") : t("bulk.spam")}
+                </button>
+              {/if}
+              {#if restoreAvailable && onrestore}
+                <button
+                  type="button"
+                  class="archive-button"
+                  disabled={restoreBusy}
+                  onclick={onrestore}
+                >
+                  {restoreBusy ? t("bulk.working") : t("bulk.restore")}
                 </button>
               {/if}
               {#if deleteAvailable && ondelete}

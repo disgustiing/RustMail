@@ -38,6 +38,10 @@ export interface OutgoingMessage {
   inReplyTo: string | null;
   /** Цепочка Message-ID ответа (References); пусто для пересылки. */
   references: string[];
+  /** Локальный id письма-источника ответа (для Gmail threadId). */
+  replyToMessageId?: number | null;
+  /** Локальный id пересылаемого письма (для Gmail вложений). */
+  forwardMessageId?: number | null;
 }
 
 export type RecipientField = "to" | "cc" | "bcc";
@@ -50,6 +54,10 @@ export interface ComposeDraft {
   inReplyTo?: string | null;
   /** Цепочка Message-ID ответа (References); пусто для пересылки. */
   references?: string[];
+  /** Локальный id письма-источника ответа (для Gmail threadId). */
+  replyToMessageId?: number | null;
+  /** Локальный id пересылаемого письма (для Gmail вложений). */
+  forwardMessageId?: number | null;
   cc: ComposeAddress[];
   bcc: ComposeAddress[];
   subject: string;
@@ -189,6 +197,8 @@ export function toOutgoingMessage(
         : { format: "text/plain", content: draft.body },
     inReplyTo: normalizeMessageId(draft.inReplyTo ?? null),
     references: normalizeReferences(draft.references ?? []),
+    replyToMessageId: draft.replyToMessageId ?? null,
+    forwardMessageId: draft.forwardMessageId ?? null,
   };
 }
 
@@ -256,7 +266,7 @@ export function textToHtmlParagraphs(text: string): string {
     .filter((part) => part.length > 0);
   if (paragraphs.length === 0) return "";
   return paragraphs
-    .map((part) => `<p>${part.replace(/\n/g, "<br>")}</p>`)
+    .map((part) => `<p>${escapeHtml(part).replace(/\n/g, "<br>")}</p>`)
     .join("");
 }
 
@@ -531,6 +541,8 @@ export interface ReplyAddress {
 }
 
 export interface ReplySource {
+  /** Локальный id исходного письма (есть у MessageBodyView). */
+  id?: number;
   from: ReplyAddress;
   to: ReplyAddress[];
   cc?: ReplyAddress[];
@@ -715,5 +727,7 @@ export function buildReplyDraft(
     bodyFormat: hasHtml ? "text/html" : "text/plain",
     inReplyTo: mode === "forward" ? null : messageId,
     references: mode === "forward" ? [] : normalizeReferences(messageId ? [messageId] : []),
+    replyToMessageId: mode === "forward" ? null : (source.id ?? null),
+    forwardMessageId: mode === "forward" ? (source.id ?? null) : null,
   };
 }

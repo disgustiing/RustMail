@@ -240,38 +240,38 @@ mod tests {
     #[test]
     fn normalizes_display_name_to_pure_email() {
         assert_eq!(
-            normalized_sender_email("winline <news@winline.ru>"),
-            Some("news@winline.ru".into())
+            normalized_sender_email("blocked <blocked-sender@example.com>"),
+            Some("blocked-sender@example.com".into())
         );
     }
 
     #[test]
     fn extracts_pure_email_from_header_variants() {
         assert_eq!(
-            normalized_sender_email("news@winline.ru"),
-            Some("news@winline.ru".into())
+            normalized_sender_email("blocked-sender@example.com"),
+            Some("blocked-sender@example.com".into())
         );
         assert_eq!(
-            normalized_sender_email("\"Winline, Inc.\" <News@Winline.RU>"),
-            Some("news@winline.ru".into())
+            normalized_sender_email("\"Blocked Sender, Inc.\" <blocked-sender@example.com>"),
+            Some("blocked-sender@example.com".into())
         );
         assert_eq!(
-            normalized_sender_email("Новости Вайнлайн <NEWS@winline.ru>"),
-            Some("news@winline.ru".into())
+            normalized_sender_email("Новости рассылки <blocked-sender@example.com>"),
+            Some("blocked-sender@example.com".into())
         );
         assert_eq!(
-            normalized_sender_email("  winline   <  news@winline.ru  >"),
-            Some("news@winline.ru".into())
+            normalized_sender_email("  blocked   <  blocked-sender@example.com  >"),
+            Some("blocked-sender@example.com".into())
         );
     }
 
     #[test]
     fn rejects_invalid_addresses() {
         assert_eq!(normalized_sender_email(""), None);
-        assert_eq!(normalized_sender_email("winline"), None);
-        assert_eq!(normalized_sender_email("winline <not-an-email>"), None);
-        assert_eq!(normalized_sender_email("<news@winline.ru"), None);
-        assert_eq!(normalized_sender_email("news@@winline.ru"), None);
+        assert_eq!(normalized_sender_email("blocked"), None);
+        assert_eq!(normalized_sender_email("blocked <not-an-email>"), None);
+        assert_eq!(normalized_sender_email("<blocked-sender@example.com"), None);
+        assert_eq!(normalized_sender_email("news@@example.com"), None);
         assert_eq!(normalized_sender_email("a@b.com\r\nBcc: x@y.com"), None);
     }
 }

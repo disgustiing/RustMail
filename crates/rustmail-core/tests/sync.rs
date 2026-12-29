@@ -14,7 +14,7 @@ use rustmail_core::domain::mailbox::MailboxRole;
 use rustmail_core::ports::imap::{
     DeleteRequest, FetchFailure, FetchFlagsRequest, FetchOutcome, FetchRequest, ImapCredentials,
     ImapEndpoint, ImapFetch, ImapProbe, MoveRequest, RemoteFlags, RemoteMailbox, StoreFlagsRequest,
-    StoreSeenRequest,
+    StoreSeenRequest, UidIndex,
 };
 use rustmail_core::ports::SecretStore;
 use rustmail_core::services::sync::SyncService;
@@ -30,6 +30,7 @@ struct FakeState {
     probe_calls: usize,
     /// Ошибка SELECT/FETCH для конкретной папки (remote_key).
     fetch_errors: HashMap<String, String>,
+    range_errors: HashSet<u32>,
     seen_calls: Vec<StoreSeenRequest>,
     seen_errors: HashMap<String, String>,
     seen_many_calls: Vec<StoreFlagsRequest>,
@@ -54,10 +55,20 @@ impl ImapFetch for FakeFetcher {
     async fn fetch_since(&self, request: FetchRequest) -> CoreResult<FetchOutcome> {
         let last_uid = request.last_uid;
         let known_validity = request.known_uid_validity;
+        let uid_range = request.uid_range;
+        let reset_batch_size = request.reset_batch_size;
         let remote_key = request.mailbox_remote_key.clone();
         let state = self.state.lock().unwrap();
         if let Some(error) = state.fetch_errors.get(&remote_key) {
             return Err(rustmail_core::CoreError::Connection(error.clone()));
+        }
+        if request
+            .uid_range
+            .is_some_and(|(start, _)| state.range_errors.contains(&start))
+        {
+            return Err(rustmail_core::CoreError::Connection(
+                "ошибка порции FETCH".into(),
+            ));
         }
         self.calls.lock().unwrap().push(request);
         let mut outcome = state
@@ -66,13 +77,37 @@ impl ImapFetch for FakeFetcher {
             .cloned()
             .unwrap_or_else(|| state.outcome.clone());
         let reset = known_validity.is_some_and(|known| known != outcome.uid_validity);
-        if !known_validity.is_some_and(|known| known != outcome.uid_validity) && !reset {
+        if let Some((start, end)) = uid_range {
+            outcome
+                .messages
+                .retain(|message| message.uid >= start && message.uid <= end);
+        } else if reset {
+            outcome
+                .messages
+                .retain(|message| message.uid <= reset_batch_size);
+        } else {
             outcome.messages.retain(|m| match last_uid {
                 Some(last) => m.uid > last,
                 None => true,
             });
         }
         Ok(outcome)
+    }
+
+    async fn fetch_uid_index(&self, request: FetchFlagsRequest) -> CoreResult<UidIndex> {
+        let state = self.state.lock().unwrap();
+        if let Some(error) = state.fetch_errors.get(&request.mailbox_remote_key) {
+            return Err(rustmail_core::CoreError::Connection(error.clone()));
+        }
+        let outcome = state
+            .outcomes
+            .get(&request.mailbox_remote_key)
+            .unwrap_or(&state.outcome);
+        Ok(UidIndex {
+            uid_validity: outcome.uid_validity,
+            uid_next: outcome.uid_next,
+            uids: outcome.messages.iter().map(|message| message.uid).collect(),
+        })
     }
 
     async fn mark_seen(&self, request: StoreSeenRequest) -> CoreResult<()> {
@@ -227,6 +262,7 @@ fn fetcher_with(outcome: FetchOutcome) -> Arc<FakeFetcher> {
             probe_error: None,
             probe_calls: 0,
             fetch_errors: HashMap::new(),
+            range_errors: HashSet::new(),
             seen_calls: Vec::new(),
             seen_errors: HashMap::new(),
             seen_many_calls: Vec::new(),
@@ -334,6 +370,10 @@ async fn empty_folder_sync_does_not_violate_cursor_constraint() {
 async fn missing_uidnext_from_server_is_stored_as_null() {
     let env = TempEnv::new("sync-no-uidnext").await;
     let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-nouidnext").await;
+    MailboxRepo::new(env.pool.clone())
+        .set_uid_validity_only(mailbox.id, Some(3))
+        .await
+        .unwrap();
     let fetcher = fetcher_with(outcome(3, 0, vec![message(5)]));
     let service = service(&env, &account, fetcher);
 
@@ -379,6 +419,302 @@ async fn uid_validity_change_replaces_local_messages_and_resets_cursor() {
     assert_eq!(saved.uid_validity, Some(2));
     assert_eq!(saved.last_uid, Some(20));
 
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn одинаковый_uid_в_разных_папках_не_смешивает_письма() {
+    let env = TempEnv::new("sync-same-uid-two-mailboxes").await;
+    let (account, inbox) = seed_account_mailbox(&env.pool, "acc-uid-scope").await;
+    let other = add_folder(&env, &account, "Other", "custom").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher);
+    service.sync_mailbox(&account.id, inbox.id).await.unwrap();
+    service.sync_mailbox(&account.id, other.id).await.unwrap();
+    let repo = MessageRepo::new(env.pool.clone());
+    let inbox_row = repo
+        .find_by_remote_uid(&account.id, inbox.id, 1, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let other_row = repo
+        .find_by_remote_uid(&account.id, other.id, 1, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(inbox_row.id, other_row.id);
+    service.sync_mailbox(&account.id, inbox.id).await.unwrap();
+    service.sync_mailbox(&account.id, other.id).await.unwrap();
+    assert_eq!(repo.count_by_mailbox(inbox.id).await.unwrap().0, 1);
+    assert_eq!(repo.count_by_mailbox(other.id).await.unwrap().0, 1);
+    repo.delete(inbox_row.id).await.unwrap();
+    assert!(repo.get(other_row.id).await.unwrap().is_some());
+    assert_eq!(repo.count_by_mailbox(other.id).await.unwrap().0, 1);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn перенос_получает_новый_uid_назначения_без_слияния_с_другим_письмом() {
+    let env = TempEnv::new("sync-move-new-uid").await;
+    let (account, inbox) = seed_account_mailbox(&env.pool, "acc-move-new-uid").await;
+    let archive = add_folder(&env, &account, "Archive", "archive").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, inbox.id).await.unwrap();
+    service.sync_mailbox(&account.id, archive.id).await.unwrap();
+    let repo = MessageRepo::new(env.pool.clone());
+    let source = repo
+        .find_by_remote_uid(&account.id, inbox.id, 1, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = repo
+        .find_by_remote_uid(&account.id, archive.id, 1, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        service
+            .move_messages(inbox.id, &[source.id], "archive")
+            .await
+            .unwrap()
+            .processed,
+        1
+    );
+    assert!(repo.imap_location(source.id).await.unwrap().is_none());
+    let mut moved = message(10);
+    moved.uid = 50;
+    fetcher
+        .state
+        .lock()
+        .unwrap()
+        .outcomes
+        .insert("Archive".into(), outcome(1, 51, vec![message(10), moved]));
+    service.sync_mailbox(&account.id, archive.id).await.unwrap();
+    assert_eq!(
+        repo.imap_location(source.id).await.unwrap().unwrap().uid,
+        50
+    );
+    assert_eq!(repo.imap_location(other.id).await.unwrap().unwrap().uid, 10);
+    assert_eq!(repo.count_by_mailbox(archive.id).await.unwrap().0, 2);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn ошибка_второй_порции_сохраняет_старое_поколение_и_допускает_повтор() {
+    let env = TempEnv::new("sync-validity-page-error").await;
+    let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-page-error").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    {
+        let mut state = fetcher.state.lock().unwrap();
+        state.outcome = outcome(2, 33, vec![message(2), message(18)]);
+        state.range_errors.insert(18);
+    }
+    assert!(service.sync_mailbox(&account.id, mailbox.id).await.is_err());
+    let staged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM imap_sync_stage")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(staged, 0);
+    let protected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM imap_stage_blobs")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(protected, 0);
+    let repo = MessageRepo::new(env.pool.clone());
+    assert!(repo
+        .find_by_remote_uid(&account.id, mailbox.id, 1, 10)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        MailboxRepo::new(env.pool.clone())
+            .get(mailbox.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .uid_validity,
+        Some(1)
+    );
+    assert_eq!(repo.count_by_mailbox(mailbox.id).await.unwrap().0, 1);
+    fetcher.state.lock().unwrap().range_errors.clear();
+    let retried = service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    assert_eq!(retried.stored, 2);
+    assert_eq!(
+        service
+            .sync_mailbox(&account.id, mailbox.id)
+            .await
+            .unwrap()
+            .stored,
+        0
+    );
+    assert_eq!(repo.count_by_mailbox(mailbox.id).await.unwrap().0, 2);
+    assert_eq!(
+        MailboxRepo::new(env.pool.clone())
+            .get(mailbox.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .uid_validity,
+        Some(2)
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn разреженные_uid_не_создают_запрос_на_каждый_пустой_диапазон() {
+    let env = TempEnv::new("sync-validity-sparse-uid").await;
+    let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-sparse-uid").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    fetcher.calls.lock().unwrap().clear();
+    fetcher.state.lock().unwrap().outcome =
+        outcome(2, 1_000_001, vec![message(2), message(1_000_000)]);
+    let result = service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    assert_eq!(result.stored, 2);
+    {
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].uid_range, Some((1_000_000, 1_000_000)));
+    }
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn ошибка_записи_нового_поколения_откатывает_всю_папку() {
+    let env = TempEnv::new("sync-validity-write-error").await;
+    let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-write-error").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    fetcher.state.lock().unwrap().outcome = outcome(2, 12, vec![message(11)]);
+    sqlx::query("CREATE TRIGGER fail_new_imap_generation BEFORE INSERT ON message_labels BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        .execute(&env.pool).await.unwrap();
+    assert!(service.sync_mailbox(&account.id, mailbox.id).await.is_err());
+    let repo = MessageRepo::new(env.pool.clone());
+    assert!(repo
+        .find_by_remote_uid(&account.id, mailbox.id, 1, 10)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(repo.count_by_mailbox(mailbox.id).await.unwrap().0, 1);
+    assert_eq!(
+        MailboxRepo::new(env.pool.clone())
+            .get(mailbox.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .uid_validity,
+        Some(1)
+    );
+    sqlx::query("DROP TRIGGER fail_new_imap_generation")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .sync_mailbox(&account.id, mailbox.id)
+            .await
+            .unwrap()
+            .stored,
+        1
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn отсутствие_uidnext_при_смене_uidvalidity_сохраняет_старую_папку() {
+    let env = TempEnv::new("sync-validity-no-uidnext").await;
+    let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-no-next-reset").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    fetcher.state.lock().unwrap().outcome = outcome(2, 0, vec![message(11)]);
+    assert!(service.sync_mailbox(&account.id, mailbox.id).await.is_err());
+    assert_eq!(
+        MessageRepo::new(env.pool.clone())
+            .count_by_mailbox(mailbox.id)
+            .await
+            .unwrap()
+            .0,
+        1
+    );
+    assert_eq!(
+        MailboxRepo::new(env.pool.clone())
+            .get(mailbox.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .uid_validity,
+        Some(1)
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn ошибка_mime_при_смене_uidvalidity_сохраняет_старое_письмо() {
+    let env = TempEnv::new("sync-validity-mime-error").await;
+    let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-mime-reset").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    let mut invalid = message(11);
+    invalid.raw.clear();
+    assert!(rustmail_core::adapters::mime::parse_message(&invalid.raw).is_err());
+    fetcher.state.lock().unwrap().outcome = outcome(2, 12, vec![invalid]);
+    assert!(service.sync_mailbox(&account.id, mailbox.id).await.is_err());
+    let repo = MessageRepo::new(env.pool.clone());
+    assert!(repo
+        .find_by_remote_uid(&account.id, mailbox.id, 1, 10)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(repo.count_by_mailbox(mailbox.id).await.unwrap().0, 1);
+    assert_eq!(
+        MailboxRepo::new(env.pool.clone())
+            .get(mailbox.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .uid_validity,
+        Some(1)
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn частичный_fetch_при_смене_uidvalidity_сохраняет_старое_поколение() {
+    let env = TempEnv::new("sync-validity-partial-fetch").await;
+    let (account, mailbox) = seed_account_mailbox(&env.pool, "acc-partial-reset").await;
+    let fetcher = fetcher_with(outcome(1, 11, vec![message(10)]));
+    let service = service(&env, &account, fetcher.clone());
+    service.sync_mailbox(&account.id, mailbox.id).await.unwrap();
+    let mut partial = outcome(2, 12, vec![message(11)]);
+    partial.failures.push(FetchFailure {
+        uid: 11,
+        reason: "ошибка разбора FETCH".into(),
+    });
+    fetcher.state.lock().unwrap().outcome = partial;
+    assert!(service.sync_mailbox(&account.id, mailbox.id).await.is_err());
+    let repo = MessageRepo::new(env.pool.clone());
+    assert!(repo
+        .find_by_remote_uid(&account.id, mailbox.id, 1, 10)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(repo.count_by_mailbox(mailbox.id).await.unwrap().0, 1);
+    assert_eq!(
+        MailboxRepo::new(env.pool.clone())
+            .get(mailbox.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .uid_validity,
+        Some(1)
+    );
     env.cleanup().await;
 }
 
@@ -808,6 +1144,8 @@ async fn move_messages_to_archive_removes_label_after_server_success() {
     assert_eq!(scope_counts[1], (2, 2));
 
     // Разархивация: те же письма возвращаются в «Входящие» на сервере.
+    // MOVE выдаёт новый UID в папке назначения; сначала узнаём его через FETCH.
+    service.sync_mailbox(&account.id, archive.id).await.unwrap();
     let result = service
         .move_messages(archive.id, &ids, "inbox")
         .await
@@ -1210,12 +1548,12 @@ async fn sync_refreshes_flags_of_existing_messages() {
 
     let repo = MessageRepo::new(env.pool.clone());
     let row10 = repo
-        .find_by_remote_uid(&account.id, 1, 10)
+        .find_by_remote_uid(&account.id, mailbox.id, 1, 10)
         .await
         .unwrap()
         .unwrap();
     let row11 = repo
-        .find_by_remote_uid(&account.id, 1, 11)
+        .find_by_remote_uid(&account.id, mailbox.id, 1, 11)
         .await
         .unwrap()
         .unwrap();
@@ -1296,6 +1634,7 @@ async fn restore_from_trash_returns_messages_to_original_folder() {
         2
     );
 
+    service.sync_mailbox(&account.id, trash.id).await.unwrap();
     let result = service.restore_from_trash(trash.id, &ids).await.unwrap();
     assert_eq!(result.processed, 2);
     assert_eq!(result.failed, 0);
@@ -1347,6 +1686,7 @@ async fn restore_from_trash_falls_back_to_inbox_when_origin_unknown() {
         .await
         .unwrap();
 
+    service.sync_mailbox(&account.id, trash.id).await.unwrap();
     let result = service.restore_from_trash(trash.id, &ids).await.unwrap();
     assert_eq!(result.processed, 1);
     assert!(result.fell_back_to_inbox);
@@ -1376,6 +1716,7 @@ async fn delete_forever_expunges_on_server_and_removes_locally() {
         .await
         .unwrap();
 
+    service.sync_mailbox(&account.id, trash.id).await.unwrap();
     let result = service.delete_forever(trash.id, &ids).await.unwrap();
     assert_eq!(result.processed, 2);
     assert_eq!(result.failed, 0);
@@ -1411,6 +1752,7 @@ async fn delete_forever_server_error_keeps_messages() {
         .move_messages(inbox.id, &ids, "trash")
         .await
         .unwrap();
+    service.sync_mailbox(&account.id, trash.id).await.unwrap();
     {
         let mut state = fetcher.state.lock().unwrap();
         state
@@ -1489,6 +1831,7 @@ async fn unarchive_and_trash_restore_use_different_destinations() {
         .move_messages(inbox.id, &[first], "trash")
         .await
         .unwrap();
+    service.sync_mailbox(&account.id, trash.id).await.unwrap();
     let restored = service
         .restore_from_trash(trash.id, &[first])
         .await
@@ -1501,6 +1844,15 @@ async fn unarchive_and_trash_restore_use_different_destinations() {
         .move_messages(inbox.id, &[second], "archive")
         .await
         .unwrap();
+    fetcher.state.lock().unwrap().outcomes.insert(
+        "Archive".into(),
+        outcome(
+            1,
+            12,
+            vec![unread_message(msgs[1].remote_uid.unwrap() as u32)],
+        ),
+    );
+    service.sync_mailbox(&account.id, archive.id).await.unwrap();
     let unarchived = service
         .move_messages(archive.id, &[second], "inbox")
         .await

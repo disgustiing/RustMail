@@ -28,6 +28,42 @@ impl BodyFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftSendState {
+    Active,
+    Syncing,
+    Deleting,
+    Sending,
+    Indeterminate,
+    SentPendingCleanup,
+}
+
+impl DraftSendState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Syncing => "syncing",
+            Self::Deleting => "deleting",
+            Self::Sending => "sending",
+            Self::Indeterminate => "indeterminate",
+            Self::SentPendingCleanup => "sent_pending_cleanup",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "active" => Self::Active,
+            "sending" => Self::Sending,
+            "syncing" => Self::Syncing,
+            "deleting" => Self::Deleting,
+            "indeterminate" => Self::Indeterminate,
+            "sent_pending_cleanup" => Self::SentPendingCleanup,
+            _ => Self::Indeterminate,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub id: String,
@@ -51,6 +87,21 @@ pub struct Draft {
     pub remote_key: Option<String>,
     pub last_sync_at: Option<i64>,
     pub sync_error: Option<String>,
+    pub send_state: DraftSendState,
+    /// Monotonic local content version; a stale autosave must not replace it.
+    pub content_revision: i64,
+    /// Verified identity of the current server copy, if it was created by a
+    /// version of RustMail which writes operation headers.
+    pub copy_operation_id: Option<String>,
+    pub copy_fingerprint: Option<String>,
+    /// Durable identity of the most recent, possibly incomplete APPEND.
+    pub pending_operation_id: Option<String>,
+    pub pending_fingerprint: Option<String>,
+    pub append_phase: String,
+    pub recovery_required: bool,
+    pub recovery_checked: bool,
+    pub delete_confirmed: bool,
+    pub delete_attempting: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -75,6 +126,17 @@ impl Draft {
             remote_key: None,
             last_sync_at: None,
             sync_error: None,
+            send_state: DraftSendState::Active,
+            content_revision: 0,
+            copy_operation_id: None,
+            copy_fingerprint: None,
+            pending_operation_id: None,
+            pending_fingerprint: None,
+            append_phase: "none".into(),
+            recovery_required: false,
+            recovery_checked: false,
+            delete_confirmed: false,
+            delete_attempting: false,
             created_at: now,
             updated_at: now,
         }

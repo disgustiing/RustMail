@@ -31,6 +31,14 @@ const ROLE_KEYS: Partial<Record<MailboxRole, MessageKey>> = {
   all: "folder.all",
 };
 
+const GMAIL_CATEGORY_LABELS: Record<string, string> = {
+  CATEGORY_PERSONAL: "Основные",
+  CATEGORY_PROMOTIONS: "Промоакции",
+  CATEGORY_SOCIAL: "Соцсети",
+  CATEGORY_UPDATES: "Обновления",
+  CATEGORY_FORUMS: "Форумы",
+};
+
 /**
  * Проверенные сопоставления оригинальных английских имён папок (Mail.ru и
  * других серверов без special-use). Только для отображения: на сервере имя
@@ -86,8 +94,20 @@ export function buildFolderTree(mailboxes: AccountMailbox[]): FolderNode[] {
   const delimiter = detectDelimiter(mailboxes);
   const roots: FolderNode[] = [];
   const byPath = new Map<string, FolderNode>();
+  const categories: FolderNode[] = [];
 
   for (const mailbox of mailboxes) {
+    if (GMAIL_CATEGORY_LABELS[mailbox.remoteKey]) {
+      categories.push({
+        key: `m:${mailbox.id}`,
+        name: mailbox.name,
+        label: GMAIL_CATEGORY_LABELS[mailbox.remoteKey] ?? folderLabel(mailbox),
+        title: mailbox.name,
+        mailbox,
+        children: [],
+      });
+      continue;
+    }
     const segments = delimiter
       ? mailbox.name.split(delimiter).filter((segment) => segment.length > 0)
       : [mailbox.name];
@@ -125,6 +145,10 @@ export function buildFolderTree(mailboxes: AccountMailbox[]): FolderNode[] {
     }
   }
 
+  if (categories.length > 0) {
+    categories.sort((a, b) => Object.keys(GMAIL_CATEGORY_LABELS).indexOf(a.mailbox!.remoteKey) - Object.keys(GMAIL_CATEGORY_LABELS).indexOf(b.mailbox!.remoteKey));
+    roots.push({ key: "g:gmail-categories", name: "Категории Gmail", label: "Категории Gmail", title: "Категории Gmail", mailbox: null, children: categories });
+  }
   return roots;
 }
 

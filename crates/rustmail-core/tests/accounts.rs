@@ -1,21 +1,27 @@
 mod common;
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use common::*;
 use rustmail_core::adapters::build_mime;
 use rustmail_core::adapters::files::BlobStore;
 use rustmail_core::adapters::sqlite::BlobRepo;
-use rustmail_core::adapters::sqlite::{AccountRepo, DraftRepo, MailboxRepo, MessageRepo};
+use rustmail_core::adapters::sqlite::{
+    AccountRecord, AccountRepo, DraftRepo, MailboxRepo, MessageRepo, NewMailbox,
+};
 use rustmail_core::adapters::MemorySecretStore;
-use rustmail_core::domain::draft::{BodyFormat, DraftContent};
+use rustmail_core::domain::account::{AuthKind, GmailPermission, OAuthProvider, OAuthStatus};
+use rustmail_core::domain::draft::{BodyFormat, DraftContent, DraftSendState};
 use rustmail_core::domain::mailbox::MailboxRole;
 use rustmail_core::domain::message::Address;
+use rustmail_core::error::OAuthError;
 use rustmail_core::ports::imap::{
-    DeleteRequest, FetchFlagsRequest, FetchOutcome, FetchRequest, FetchedMessage, ImapAppend,
-    ImapCredentials, ImapEndpoint, ImapFetch, ImapProbe, MoveRequest, RemoteFlags, RemoteMailbox,
-    StoreFlagsRequest, StoreSeenRequest,
+    DeleteRequest, DraftCopyLocation, DraftCopyRequest, FetchFlagsRequest, FetchOutcome,
+    FetchRequest, FetchedMessage, ImapAppend, ImapCredentials, ImapEndpoint, ImapFetch, ImapProbe,
+    MoveRequest, RemoteFlags, RemoteMailbox, StoreFlagsRequest, StoreSeenRequest,
 };
 use rustmail_core::ports::mail::OutboundAttachment;
 use rustmail_core::ports::mail::{
@@ -31,6 +37,10 @@ use rustmail_core::services::draft_attachments::{
 use rustmail_core::services::drafts::{DraftService, DraftSyncState};
 use rustmail_core::services::mail_send::{
     refresh_after_send, MailSendService, OutgoingInput, SendReport, SentCopy,
+};
+use rustmail_core::services::oauth::token_manager::{oauth_secret_ref, TokenManager};
+use rustmail_core::services::oauth::{
+    flow::OAuthService, BoxFuture, OAuthBackend, TokenError, TokenFailure, TokenSet, UserIdentity,
 };
 use rustmail_core::services::sync::SyncService;
 use rustmail_core::CoreError;
@@ -165,6 +175,7 @@ async fn add_account_stores_secret_and_folders_without_password_in_db() {
     assert_eq!(view.email, "user@example.com");
     assert_eq!(view.display_name.as_deref(), Some("Рабочая почта"));
     assert_eq!(view.imap_security.as_str(), "tls");
+    assert_eq!(view.auth_kind, AuthKind::Password);
     assert_eq!(view.mailboxes.len(), 2);
     assert_eq!(view.mailboxes[0].role, MailboxRole::Inbox);
     assert_eq!(view.mailboxes[1].role, MailboxRole::Sent);
@@ -180,7 +191,7 @@ async fn add_account_stores_secret_and_folders_without_password_in_db() {
         .unwrap();
     assert_eq!(record.secret_ref, format!("rustmail:{}", view.id));
     assert_eq!(record.kind, "imap");
-    assert_eq!(record.auth_kind, "password");
+    assert_eq!(record.auth_kind, AuthKind::Password);
     assert_eq!(record.imap_host.as_deref(), Some("imap.example.com"));
     assert_eq!(record.imap_port, Some(993));
 
@@ -682,6 +693,8 @@ fn mail_input(account_id: &str) -> OutgoingInput {
         attachments: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
+        reply_to_message_id: None,
+        forward_message_id: None,
     }
 }
 
@@ -801,6 +814,37 @@ async fn mail_send_builds_multipart_sanitized_html_unicode_subject_without_bcc_h
 }
 
 #[tokio::test]
+async fn mail_send_preserves_semantic_html_blocks_and_cyrillic() {
+    let env = TempEnv::new("mail-semantic-html").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_smtp(&env, &secrets).await;
+    let transport = FakeTransport::delivered();
+    let append = FakeAppend::ok();
+    let svc = mail_service(&env, &secrets, &transport, &append);
+    let mut input = mail_input(&account_id);
+    input.text = None;
+    input.html = Some(
+        "<h1>Заголовок</h1><h2>Подзаголовок</h2><h3>Третий уровень</h3><p>Абзац &amp; текст <b>жирный</b> <i>курсив</i></p><ul><li>Один</li></ul><ol><li>Два</li></ol>".into(),
+    );
+
+    let validated = svc.validate(&input).await.unwrap();
+    let (raw, _) = build_mime(&validated).unwrap();
+    let parsed = rustmail_core::adapters::mime::parse_message(&raw).unwrap();
+    let html = parsed.html_safe.unwrap();
+    assert!(html.contains("<h1>Заголовок</h1>"));
+    assert!(html.contains("<h2>Подзаголовок</h2>"));
+    assert!(html.contains("<h3>Третий уровень</h3>"));
+    assert!(html.contains("<p>Абзац &amp; текст"));
+    assert!(html.contains("<b>жирный</b>"));
+    assert!(html.contains("<i>курсив</i>"));
+    assert!(html.contains("<ul><li>Один</li></ul>"));
+    assert!(html.contains("<ol><li>Два</li></ol>"));
+    assert!(parsed.text_plain.contains("Заголовок"));
+    assert!(parsed.text_plain.contains("Абзац"));
+    env.cleanup().await;
+}
+
+#[tokio::test]
 async fn mail_send_without_smtp_settings_or_secret_is_rejected() {
     let env = TempEnv::new("mail-no-smtp").await;
     let secrets = Arc::new(MemorySecretStore::new());
@@ -855,6 +899,25 @@ async fn mail_send_indeterminate_is_reported_without_resend_or_sent_copy() {
     let transport = FakeTransport::indeterminate();
     let append = FakeAppend::ok();
     let svc = mail_service(&env, &secrets, &transport, &append);
+    let draft_svc = draft_service(
+        &env,
+        &secrets,
+        &DraftAppendFake::ok(),
+        &DeleteSpy::default(),
+    );
+    let draft = draft_svc
+        .save(
+            &account_id,
+            None,
+            draft_content("Черновик до отправки", false),
+        )
+        .await
+        .unwrap();
+    let (attachments, _) = attachment_service_for(&env);
+    let attachment = attachments
+        .add(&draft.id, incoming("note.txt", b"draft data"))
+        .await
+        .unwrap();
 
     let report = svc.send(&mail_input(&account_id)).await.unwrap();
     match report {
@@ -873,6 +936,11 @@ async fn mail_send_indeterminate_is_reported_without_resend_or_sent_copy() {
         0,
         "копия не сохраняется при неопределённом итоге"
     );
+    assert_eq!(
+        draft_svc.get(&draft.id).await.unwrap().subject,
+        "Черновик до отправки"
+    );
+    assert_eq!(attachments.list(&draft.id).await.unwrap(), vec![attachment]);
     env.cleanup().await;
 }
 
@@ -1160,6 +1228,7 @@ async fn refresh_after_send_error_keeps_sent_report_without_resend() {
 
 type DraftAppendCalls = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 type DeletedCalls = Arc<Mutex<Vec<(String, Vec<u32>)>>>;
+type CheckedVersions = Arc<Mutex<Vec<(Option<u32>, Option<u32>, u32)>>>;
 
 #[derive(Clone)]
 struct DraftAppendFake {
@@ -1167,6 +1236,7 @@ struct DraftAppendFake {
     next_uid: Arc<Mutex<u32>>,
     failure: Option<String>,
     returns_uid: bool,
+    pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 impl DraftAppendFake {
@@ -1176,6 +1246,7 @@ impl DraftAppendFake {
             next_uid: Arc::new(Mutex::new(10)),
             failure: None,
             returns_uid: true,
+            pause: None,
         }
     }
 
@@ -1216,24 +1287,79 @@ impl ImapAppend for DraftAppendFake {
             .lock()
             .unwrap()
             .push((remote_key.to_string(), flags.to_string(), raw.to_vec()));
-        if !self.returns_uid {
-            return Ok(None);
+        if let Some((started, release)) = &self.pause {
+            started.notify_one();
+            release.notified().await;
         }
         let mut uid = self.next_uid.lock().unwrap();
         let current = *uid;
         *uid += 1;
-        Ok(Some(current))
+        Ok(self.returns_uid.then_some(current))
     }
 }
 
 #[derive(Clone, Default)]
 struct DeleteSpy {
     deleted: DeletedCalls,
+    checked_versions: CheckedVersions,
     fail: bool,
+    invisible: bool,
+    pause_delete: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    copies: Option<DraftAppendCalls>,
+    uid_validity: Option<u32>,
 }
 
 #[async_trait]
 impl ImapFetch for DeleteSpy {
+    async fn locate_draft_copy(
+        &self,
+        request: DraftCopyRequest,
+    ) -> rustmail_core::CoreResult<Option<DraftCopyLocation>> {
+        let matches = self.matching_copies(&request);
+        if matches.len() > 1 {
+            return Err(CoreError::Protocol("несколько копий черновика".into()));
+        }
+        Ok(matches.first().copied().map(|uid| DraftCopyLocation {
+            uid,
+            uid_validity: self.uid_validity.unwrap_or(1),
+        }))
+    }
+
+    async fn delete_draft_copy(
+        &self,
+        request: DraftCopyRequest,
+    ) -> rustmail_core::CoreResult<bool> {
+        if let Some((started, release)) = &self.pause_delete {
+            started.notify_one();
+            release.notified().await;
+        }
+        self.checked_versions.lock().unwrap().push((
+            request.known_uid,
+            request.known_uid_validity,
+            self.uid_validity.unwrap_or(1),
+        ));
+        if self.fail {
+            return Err(CoreError::Connection("DELETE недоступен".into()));
+        }
+        let matches = self.matching_copies(&request);
+        if matches.len() > 1 {
+            return Err(CoreError::Protocol("несколько копий черновика".into()));
+        }
+        let Some(uid) = matches.first().copied() else {
+            return Ok(false);
+        };
+        if !request.allow_search_fallback
+            && (request.known_uid != Some(uid)
+                || request.known_uid_validity != Some(self.uid_validity.unwrap_or(1)))
+        {
+            return Err(CoreError::Protocol("UIDVALIDITY изменился".into()));
+        }
+        self.deleted
+            .lock()
+            .unwrap()
+            .push((request.mailbox_remote_key, vec![uid]));
+        Ok(true)
+    }
     async fn fetch_since(&self, _request: FetchRequest) -> rustmail_core::CoreResult<FetchOutcome> {
         Ok(FetchOutcome {
             uid_validity: 1,
@@ -1268,6 +1394,46 @@ impl ImapFetch for DeleteSpy {
     }
 }
 
+impl DeleteSpy {
+    fn matching_copies(&self, request: &DraftCopyRequest) -> Vec<u32> {
+        if self.invisible {
+            return Vec::new();
+        }
+        let Some(copies) = &self.copies else {
+            return Vec::new();
+        };
+        let deleted = self.deleted.lock().unwrap();
+        copies
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(index, (mailbox, _, raw))| {
+                let uid = *index as u32 + 10;
+                mailbox == &request.mailbox_remote_key
+                    && raw
+                        .windows(request.message_id.len())
+                        .any(|part| part == request.message_id.as_bytes())
+                    && request.operation_id.as_ref().is_none_or(|operation_id| {
+                        raw.windows(operation_id.len())
+                            .any(|part| part == operation_id.as_bytes())
+                    })
+                    && request
+                        .content_fingerprint
+                        .as_ref()
+                        .is_none_or(|fingerprint| {
+                            raw.windows(fingerprint.len())
+                                .any(|part| part == fingerprint.as_bytes())
+                        })
+                    && !deleted
+                        .iter()
+                        .any(|(key, uids)| key == mailbox && uids.contains(&uid))
+            })
+            .map(|(index, _)| index as u32 + 10)
+            .collect()
+    }
+}
+
 fn draft_service(
     env: &TempEnv,
     secrets: &Arc<MemorySecretStore>,
@@ -1281,8 +1447,323 @@ fn draft_service(
         MailboxRepo::new(env.pool.clone()),
         secrets.clone(),
         Arc::new(append.clone()),
-        Arc::new(delete.clone()),
+        Arc::new(DeleteSpy {
+            copies: Some(append.calls.clone()),
+            uid_validity: delete.uid_validity.or(Some(1)),
+            ..delete.clone()
+        }),
     )
+}
+
+#[tokio::test]
+async fn interrupted_append_recovers_unique_operation_without_second_append() {
+    let env = TempEnv::new("draft-recovery-unique").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut append = DraftAppendFake::ok();
+    append.pause = Some((started.clone(), release));
+    let spy = DeleteSpy {
+        uid_validity: Some(42),
+        ..DeleteSpy::default()
+    };
+    let svc = draft_service(&env, &secrets, &append, &spy);
+    let draft = svc
+        .save(&account_id, None, draft_content("Recovery", false))
+        .await
+        .unwrap();
+    let (attachments, _store) = attachment_service_for(&env);
+    let attachment = attachments
+        .add(&draft.id, incoming("recovery.txt", b"keep attachment"))
+        .await
+        .unwrap();
+    let worker = svc.clone();
+    let id = draft.id.clone();
+    let task = tokio::spawn(async move { worker.sync_to_server(&id).await });
+    started.notified().await;
+    task.abort();
+    let _ = task.await;
+    drop(svc);
+    drop(attachments);
+    env.pool.close().await;
+    let reopened_env = TempEnv {
+        dir: env.dir.clone(),
+        pool: rustmail_core::db::open_and_migrate(&env.dir.join("rustmail.db"))
+            .await
+            .unwrap(),
+    };
+    reopened_env.pool.mark_interrupted().await.unwrap();
+    let svc = draft_service(&reopened_env, &secrets, &append, &spy);
+    let (attachments, store) = attachment_service_for(&reopened_env);
+    let pending = svc.get(&draft.id).await.unwrap();
+    assert!(pending.recovery_required);
+    assert!(pending.pending_operation_id.is_some());
+    assert!(pending.pending_fingerprint.is_some());
+    assert_eq!(pending.append_phase, "append_started");
+    let listed = svc.list(&account_id).await.unwrap();
+    let recovered = listed.iter().find(|item| item.id == draft.id).unwrap();
+    assert_eq!(recovered.send_state, DraftSendState::Active);
+    assert_eq!(recovered.remote_uid_validity, Some(42));
+    assert_eq!(recovered.copy_operation_id, pending.pending_operation_id);
+    assert_eq!(recovered.copy_fingerprint, pending.pending_fingerprint);
+    assert_eq!(append.call_count(), 1);
+    assert_eq!(attachments.list(&draft.id).await.unwrap().len(), 1);
+    assert_eq!(
+        store.get(&attachment.blob_sha256).unwrap(),
+        b"keep attachment"
+    );
+    assert_eq!(
+        svc.recover_sync(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    assert!(svc
+        .save_with_revision(
+            &account_id,
+            Some(&draft.id),
+            draft_content("Late autosave", false),
+            Some(draft.content_revision)
+        )
+        .await
+        .is_err());
+    reopened_env.pool.close().await;
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn interrupted_append_zero_and_multiple_matches_stay_blocked() {
+    let env = TempEnv::new("draft-recovery-ambiguous").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut append = DraftAppendFake::ok();
+    append.pause = Some((started.clone(), release));
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(&account_id, None, draft_content("Ambiguous", false))
+        .await
+        .unwrap();
+    let worker = svc.clone();
+    let id = draft.id.clone();
+    let task = tokio::spawn(async move { worker.sync_to_server(&id).await });
+    started.notified().await;
+    task.abort();
+    let _ = task.await;
+    env.pool.mark_interrupted().await.unwrap();
+    let zero = draft_service(
+        &env,
+        &secrets,
+        &append,
+        &DeleteSpy {
+            invisible: true,
+            ..DeleteSpy::default()
+        },
+    );
+    assert!(matches!(
+        zero.recover_sync(&draft.id).await.unwrap(),
+        DraftSyncState::Failed { .. }
+    ));
+    assert_eq!(
+        zero.get(&draft.id).await.unwrap().send_state,
+        DraftSendState::Syncing
+    );
+    assert!(zero.begin_send(&draft.id, &account_id).await.is_err());
+    let first_copy = append.calls.lock().unwrap()[0].clone();
+    append.calls.lock().unwrap().push(first_copy);
+    assert!(matches!(
+        svc.recover_sync(&draft.id).await.unwrap(),
+        DraftSyncState::Failed { .. }
+    ));
+    assert_eq!(
+        svc.get(&draft.id).await.unwrap().send_state,
+        DraftSendState::Syncing
+    );
+    assert_eq!(
+        append.call_count(),
+        2,
+        "the second copy was only simulated, not appended by recovery"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn late_append_completion_cannot_overwrite_recovered_operation() {
+    let env = TempEnv::new("draft-late-append").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut append = DraftAppendFake::ok();
+    append.pause = Some((started.clone(), release.clone()));
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(&account_id, None, draft_content("Late", false))
+        .await
+        .unwrap();
+    let worker = svc.clone();
+    let id = draft.id.clone();
+    let task = tokio::spawn(async move { worker.sync_to_server(&id).await });
+    started.notified().await;
+    env.pool.mark_interrupted().await.unwrap();
+    assert_eq!(
+        svc.recover_sync(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    let recovered = svc.get(&draft.id).await.unwrap();
+    release.notify_one();
+    assert!(
+        task.await.unwrap().is_err(),
+        "late completion must fail its CAS"
+    );
+    let after = svc.get(&draft.id).await.unwrap();
+    assert_eq!(after.remote_uid, recovered.remote_uid);
+    assert_eq!(after.copy_operation_id, recovered.copy_operation_id);
+    assert_eq!(after.send_state, DraftSendState::Active);
+    assert_eq!(append.call_count(), 1);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn confirmed_delete_completes_locally_after_restart_without_server_call() {
+    let env = TempEnv::new("draft-delete-confirmed").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(&env, &secrets, default_folders()).await;
+    let append = DraftAppendFake::ok();
+    let spy = DeleteSpy::default();
+    let svc = draft_service(&env, &secrets, &append, &spy);
+    let draft = svc
+        .save(&account_id, None, draft_content("Confirmed", false))
+        .await
+        .unwrap();
+    assert!(env
+        .pool
+        .transition_send_state(&draft.id, DraftSendState::Active, DraftSendState::Deleting)
+        .await
+        .unwrap());
+    env.pool.mark_delete_confirmed(&draft.id).await.unwrap();
+    env.pool.mark_interrupted().await.unwrap();
+    svc.delete(&draft.id).await.unwrap();
+    assert!(matches!(
+        svc.get(&draft.id).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(spy.deleted.lock().unwrap().is_empty());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn restart_before_append_releases_only_a_provably_unstarted_sync() {
+    let env = TempEnv::new("draft-unstarted-recovery").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(&env, &secrets, default_folders()).await;
+    let append = DraftAppendFake::ok();
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(&account_id, None, draft_content("Unstarted", false))
+        .await
+        .unwrap();
+    assert!(env
+        .pool
+        .transition_send_state(&draft.id, DraftSendState::Active, DraftSendState::Syncing)
+        .await
+        .unwrap());
+    env.pool.mark_interrupted().await.unwrap();
+    let list = svc.list(&account_id).await.unwrap();
+    assert_eq!(
+        list.iter()
+            .find(|item| item.id == draft.id)
+            .unwrap()
+            .send_state,
+        DraftSendState::Active
+    );
+    assert_eq!(append.call_count(), 0);
+
+    assert!(env
+        .pool
+        .transition_send_state(&draft.id, DraftSendState::Active, DraftSendState::Syncing)
+        .await
+        .unwrap());
+    env.pool
+        .prepare_append(&draft.id, "operation-pending", "fingerprint-pending")
+        .await
+        .unwrap();
+    env.pool.mark_interrupted().await.unwrap();
+    assert!(matches!(
+        svc.recover_sync(&draft.id).await.unwrap(),
+        DraftSyncState::Failed { .. }
+    ));
+    assert_eq!(
+        svc.get(&draft.id).await.unwrap().send_state,
+        DraftSendState::Syncing
+    );
+    assert_eq!(append.call_count(), 0);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_delete_after_restart_never_erases_local_draft() {
+    let env = TempEnv::new("draft-unconfirmed-delete").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok();
+    let spy = DeleteSpy {
+        invisible: true,
+        ..DeleteSpy::default()
+    };
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(&account_id, None, draft_content("Unconfirmed", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    // Simulate a crashed cleanup whose server result was never persisted.
+    assert!(env
+        .pool
+        .transition_send_state(&draft.id, DraftSendState::Active, DraftSendState::Deleting)
+        .await
+        .unwrap());
+    env.pool.mark_interrupted().await.unwrap();
+    let uncertain = draft_service(&env, &secrets, &append, &spy);
+    assert!(uncertain.delete(&draft.id).await.is_err());
+    assert_eq!(
+        uncertain.get(&draft.id).await.unwrap().send_state,
+        DraftSendState::Deleting
+    );
+    assert!(uncertain.begin_send(&draft.id, &account_id).await.is_err());
+    uncertain.resolve_uncertain_delete(&draft.id).await.unwrap();
+    assert!(matches!(
+        uncertain.get(&draft.id).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(
+        spy.deleted.lock().unwrap().is_empty(),
+        "manual resolution is read-only on IMAP"
+    );
+    env.cleanup().await;
 }
 
 async fn add_account_with_folders(
@@ -1558,7 +2039,7 @@ async fn draft_sync_resync_replaces_remote_copy_without_duplicates() {
 }
 
 #[tokio::test]
-async fn draft_sync_without_reported_uid_stays_synced_and_delete_is_best_effort() {
+async fn draft_sync_without_reported_uid_recovers_identity_and_failed_delete_keeps_local() {
     let env = TempEnv::new("draft-uid-none").await;
     let secrets = Arc::new(MemorySecretStore::new());
     let account_id = add_account_with_folders(
@@ -1582,9 +2063,9 @@ async fn draft_sync_without_reported_uid_stays_synced_and_delete_is_best_effort(
         svc.sync_to_server(&draft.id).await.unwrap(),
         DraftSyncState::Synced
     );
-    assert_eq!(svc.get(&draft.id).await.unwrap().remote_uid, None);
+    assert_eq!(svc.get(&draft.id).await.unwrap().remote_uid, Some(10));
 
-    // Недоступность серверного удаления не мешает удалить локальный черновик.
+    // При ошибке серверного удаления локальная запись сохраняет идентичность.
     let append_with_uid = DraftAppendFake::ok();
     let delete_failing = DeleteSpy {
         fail: true,
@@ -1603,9 +2084,358 @@ async fn draft_sync_without_reported_uid_stays_synced_and_delete_is_best_effort(
         failing_svc.get(&draft.id).await.unwrap().remote_uid,
         Some(10)
     );
-    failing_svc.delete(&draft.id).await.unwrap();
+    assert!(failing_svc.delete(&draft.id).await.is_err());
+    let preserved = failing_svc.get(&draft.id).await.unwrap();
+    assert_eq!(preserved.remote_uid, Some(10));
+    assert!(preserved.sync_error.is_some());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn draft_append_without_uid_does_not_reappend_when_search_is_inconclusive() {
+    let env = TempEnv::new("draft-uid-unknown").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok_without_uid();
+    let search = DeleteSpy {
+        invisible: true,
+        ..DeleteSpy::default()
+    };
+    let svc = draft_service(&env, &secrets, &append, &search);
+    let draft = svc
+        .save(&account_id, None, draft_content("Unknown UID", false))
+        .await
+        .unwrap();
     assert!(matches!(
-        failing_svc.get(&draft.id).await,
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Failed { .. }
+    ));
+    let pending = svc.get(&draft.id).await.unwrap();
+    assert_eq!(pending.remote_key.as_deref(), Some("Drafts"));
+    assert_eq!(pending.remote_uid, None);
+    assert!(matches!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Failed { .. }
+    ));
+    assert_eq!(append.call_count(), 1, "no blind APPEND on retry");
+    // A possible server-side APPEND now blocks SMTP as well. Only an explicit
+    // zero-match decision may release the draft for sending.
+    assert!(svc.begin_send(&draft.id, &account_id).await.is_err());
+    svc.resolve_uncertain_append(&draft.id).await.unwrap();
+    svc.begin_send(&draft.id, &account_id).await.unwrap();
+    svc.record_send_result(&draft.id, DraftSendState::SentPendingCleanup)
+        .await
+        .unwrap();
+    assert!(svc.begin_send(&draft.id, &account_id).await.is_err());
+    svc.delete(&draft.id).await.unwrap();
+    assert!(matches!(
+        svc.get(&draft.id).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert_eq!(append.call_count(), 1);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn confirmed_send_cleanup_can_retry_after_restart_without_smtp() {
+    let env = TempEnv::new("draft-cleanup-restart").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok();
+    let failing = DeleteSpy {
+        fail: true,
+        ..DeleteSpy::default()
+    };
+    let svc = draft_service(&env, &secrets, &append, &failing);
+    let draft = svc
+        .save(&account_id, None, draft_content("Cleanup", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    svc.begin_send(&draft.id, &account_id).await.unwrap();
+    assert!(
+        svc.begin_send(&draft.id, &account_id).await.is_err(),
+        "second send is blocked"
+    );
+    svc.record_send_result(&draft.id, DraftSendState::SentPendingCleanup)
+        .await
+        .unwrap();
+    assert!(svc.delete(&draft.id).await.is_err());
+    assert_eq!(
+        svc.get(&draft.id).await.unwrap().send_state,
+        DraftSendState::Deleting
+    );
+    let working = DeleteSpy {
+        deleted: failing.deleted.clone(),
+        ..DeleteSpy::default()
+    };
+    drop(svc);
+    env.pool.close().await;
+    let reopened_pool = rustmail_core::db::open_and_migrate(&env.dir.join("rustmail.db"))
+        .await
+        .unwrap();
+    reopened_pool.mark_interrupted().await.unwrap();
+    let reopened_env = TempEnv {
+        dir: env.dir.clone(),
+        pool: reopened_pool,
+    };
+    let restarted = draft_service(&reopened_env, &secrets, &append, &working);
+    restarted.delete(&draft.id).await.unwrap();
+    assert!(matches!(
+        restarted.get(&draft.id).await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert_eq!(append.call_count(), 1, "cleanup must not send or append");
+    reopened_env.pool.close().await;
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn uncertain_send_requires_explicit_resolution_before_retry() {
+    let env = TempEnv::new("draft-indeterminate").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(&env, &secrets, default_folders()).await;
+    let append = DraftAppendFake::ok();
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(&account_id, None, draft_content("Uncertain", false))
+        .await
+        .unwrap();
+    svc.begin_send(&draft.id, &account_id).await.unwrap();
+    assert!(svc
+        .save(
+            &account_id,
+            Some(&draft.id),
+            draft_content("late autosave", false),
+        )
+        .await
+        .is_err());
+    svc.record_send_result(&draft.id, DraftSendState::Indeterminate)
+        .await
+        .unwrap();
+    assert!(svc.begin_send(&draft.id, &account_id).await.is_err());
+    assert!(svc.delete(&draft.id).await.is_err());
+    let restarted = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    assert_eq!(
+        restarted.get(&draft.id).await.unwrap().send_state,
+        DraftSendState::Indeterminate
+    );
+    restarted
+        .resolve_uncertain_send(&draft.id, false)
+        .await
+        .unwrap();
+    restarted.begin_send(&draft.id, &account_id).await.unwrap();
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn duplicate_server_drafts_are_never_deleted_by_message_id_alone() {
+    let env = TempEnv::new("draft-duplicate-server").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok();
+    let spy = DeleteSpy::default();
+    let svc = draft_service(&env, &secrets, &append, &spy);
+    let draft = svc
+        .save(&account_id, None, draft_content("Duplicate", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    let raw = append.calls.lock().unwrap()[0].2.clone();
+    append
+        .append(
+            &ImapEndpoint {
+                host: "localhost".into(),
+                port: 993,
+                security: rustmail_core::domain::account::ImapSecurity::Tls,
+            },
+            &ImapCredentials {
+                username: "test".into(),
+                password: "unused".into(),
+            },
+            "Drafts",
+            "\\Draft",
+            &raw,
+        )
+        .await
+        .unwrap();
+    assert!(svc.delete(&draft.id).await.is_err());
+    assert!(spy.deleted.lock().unwrap().is_empty());
+    assert!(svc.get(&draft.id).await.is_ok());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn in_flight_append_blocks_send_autosave_and_delete() {
+    let env = TempEnv::new("draft-sync-race").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut append = DraftAppendFake::ok();
+    append.pause = Some((started.clone(), release.clone()));
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(&account_id, None, draft_content("Race", false))
+        .await
+        .unwrap();
+    let worker = svc.clone();
+    let draft_id = draft.id.clone();
+    let task = tokio::spawn(async move { worker.sync_to_server(&draft_id).await });
+    started.notified().await;
+    assert!(svc.begin_send(&draft.id, &account_id).await.is_err());
+    assert!(svc
+        .save(
+            &account_id,
+            Some(&draft.id),
+            draft_content("Late autosave", false)
+        )
+        .await
+        .is_err());
+    assert!(svc.delete(&draft.id).await.is_err());
+    release.notify_one();
+    assert_eq!(task.await.unwrap().unwrap(), DraftSyncState::Synced);
+    assert_eq!(svc.get(&draft.id).await.unwrap().subject, draft.subject);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn in_flight_cleanup_blocks_send_and_sync() {
+    let env = TempEnv::new("draft-delete-race").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let spy = DeleteSpy {
+        pause_delete: Some((started.clone(), release.clone())),
+        ..DeleteSpy::default()
+    };
+    let svc = draft_service(&env, &secrets, &append, &spy);
+    let draft = svc
+        .save(&account_id, None, draft_content("Delete race", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    let worker = svc.clone();
+    let draft_id = draft.id.clone();
+    let task = tokio::spawn(async move { worker.delete(&draft_id).await });
+    started.notified().await;
+    assert!(svc.begin_send(&draft.id, &account_id).await.is_err());
+    assert!(svc.sync_to_server(&draft.id).await.is_err());
+    release.notify_one();
+    task.await.unwrap().unwrap();
+    assert!(matches!(
+        svc.get(&draft.id).await,
+        Err(CoreError::NotFound(_))
+    ));
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn changed_uidvalidity_uses_verified_search_before_cleanup() {
+    let env = TempEnv::new("draft-version-change").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok();
+    let spy = DeleteSpy::default();
+    let svc = draft_service(&env, &secrets, &append, &spy);
+    let draft = svc
+        .save(&account_id, None, draft_content("Version", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    let changed = DeleteSpy {
+        uid_validity: Some(2),
+        ..spy.clone()
+    };
+    let restarted = draft_service(&env, &secrets, &append, &changed);
+    restarted.delete(&draft.id).await.unwrap();
+    assert_eq!(
+        changed.checked_versions.lock().unwrap().last().copied(),
+        Some((Some(10), Some(1), 2))
+    );
+    assert_eq!(changed.deleted.lock().unwrap().last().unwrap().1, vec![10]);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn interrupted_cleanup_state_can_retry_without_smtp() {
+    let env = TempEnv::new("draft-delete-restart").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let account_id = add_account_with_folders(
+        &env,
+        &secrets,
+        vec![remote("Drafts", "Drafts", MailboxRole::Drafts)],
+    )
+    .await;
+    let append = DraftAppendFake::ok();
+    let svc = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    let draft = svc
+        .save(
+            &account_id,
+            None,
+            draft_content("Interrupted cleanup", false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.sync_to_server(&draft.id).await.unwrap(),
+        DraftSyncState::Synced
+    );
+    assert!(env
+        .pool
+        .transition_send_state(&draft.id, DraftSendState::Active, DraftSendState::Deleting)
+        .await
+        .unwrap());
+    env.pool.mark_interrupted().await.unwrap();
+    let restarted = draft_service(&env, &secrets, &append, &DeleteSpy::default());
+    restarted.delete(&draft.id).await.unwrap();
+    assert_eq!(append.call_count(), 1);
+    assert!(matches!(
+        restarted.get(&draft.id).await,
         Err(CoreError::NotFound(_))
     ));
     env.cleanup().await;
@@ -1921,5 +2751,2302 @@ async fn reply_rejects_header_injection_and_draft_persists_reply_headers() {
         .unwrap();
     assert_eq!(plain.in_reply_to, None);
     assert!(plain.references.is_empty());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn auth_kind_schema_is_typed_and_rejects_unknown_values() {
+    let env = TempEnv::new("auth-kind-schema").await;
+    let repo = AccountRepo::new(env.pool.clone());
+
+    let schema = sqlx::query_scalar::<_, String>(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'accounts'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(schema.contains("auth_kind"));
+    assert!(schema.contains("NOT NULL"));
+    assert!(schema.contains("'password'"));
+    assert!(schema.contains("'oauth2'"));
+
+    let account = sample_account("auth-password-1");
+    let record = repo.create(&account).await.unwrap();
+    assert_eq!(record.auth_kind, AuthKind::Password);
+    assert_eq!(record.secret_ref, "rustmail:auth-password-1");
+    let raw: String = sqlx::query_scalar("SELECT auth_kind FROM accounts WHERE id = ?1")
+        .bind(&account.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(raw, "password");
+    assert_eq!(
+        repo.get(&account.id).await.unwrap().unwrap().auth_kind,
+        AuthKind::Password
+    );
+
+    let err = sqlx::query("UPDATE accounts SET auth_kind = 'kerberos' WHERE id = ?1")
+        .bind(&account.id)
+        .execute(&env.pool)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("check"), "{err}");
+
+    let mut conn = env.pool.acquire().await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET auth_kind = 'kerberos' WHERE id = ?1")
+        .bind(&account.id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let err = repo.get(&account.id).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Integrity(_)),
+        "неожиданная ошибка: {err:?}"
+    );
+    assert!(err.to_string().contains("auth_kind"), "{err}");
+    assert!(err.to_string().contains("kerberos"), "{err}");
+    env.cleanup().await;
+}
+
+struct TrackingSecrets {
+    inner: MemorySecretStore,
+    reads: Mutex<Vec<String>>,
+}
+
+impl TrackingSecrets {
+    fn new() -> Self {
+        Self {
+            inner: MemorySecretStore::new(),
+            reads: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn read_keys(&self) -> Vec<String> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    fn peek(&self, key: &str) -> rustmail_core::CoreResult<Option<String>> {
+        self.inner.get(key)
+    }
+}
+
+impl SecretStore for TrackingSecrets {
+    fn set(&self, key: &str, secret: &str) -> rustmail_core::CoreResult<()> {
+        self.inner.set(key, secret)
+    }
+
+    fn get(&self, key: &str) -> rustmail_core::CoreResult<Option<String>> {
+        self.reads.lock().unwrap().push(key.to_string());
+        self.inner.get(key)
+    }
+
+    fn delete(&self, key: &str) -> rustmail_core::CoreResult<()> {
+        self.inner.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn oauth2_account_is_rejected_by_password_scenarios() {
+    let env = TempEnv::new("oauth-guard").await;
+    let secrets = Arc::new(TrackingSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+
+    let mut oauth = sample_account("oauth-1");
+    oauth.email = "oauth@example.com".into();
+    oauth.auth_kind = AuthKind::Oauth2;
+    oauth.oauth_provider = Some(rustmail_core::domain::account::OAuthProvider::Google);
+    oauth.oauth_subject = Some("oauth@example.com".into());
+    oauth.oauth_secret_ref = Some("rustmail-oauth:oauth-1:v1".into());
+    oauth.oauth_secret_version = Some(1);
+    oauth.secret_ref = "rustmail-oauth:oauth-1".into();
+    oauth.smtp_secret_ref = Some("rustmail-smtp-oauth:oauth-1".into());
+    oauth.smtp_username = Some("oauth@example.com".into());
+    oauth.smtp_auth = Some("password".into());
+    repo.create(&oauth).await.unwrap();
+    secrets.set(&oauth.secret_ref, "not-a-password").unwrap();
+    secrets
+        .set(oauth.oauth_secret_ref.as_deref().unwrap(), "refresh-token")
+        .unwrap();
+    secrets
+        .set(
+            oauth.smtp_secret_ref.as_deref().unwrap(),
+            "not-smtp-password",
+        )
+        .unwrap();
+    assert_eq!(
+        repo.get(&oauth.id).await.unwrap().unwrap().auth_kind,
+        AuthKind::Oauth2
+    );
+
+    let probe = FakeProbe::returning(default_folders());
+    let svc = AccountService::new(
+        Arc::new(probe.clone()),
+        secrets.clone(),
+        AccountRepo::new(env.pool.clone()),
+        MailboxRepo::new(env.pool.clone()),
+    );
+    let err = svc.refresh_mailboxes(&oauth.id).await.unwrap_err();
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    assert_eq!(probe.call_count(), 0);
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+
+    let err = svc
+        .set_smtp_settings(
+            &oauth.id,
+            &SmtpSettingsInput {
+                host: "smtp.example.com".into(),
+                port: 465,
+                security: "tls".into(),
+                username: "oauth@example.com".into(),
+                password: "new-password".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+    assert!(secrets.peek(&smtp_secret_ref(&oauth.id)).unwrap().is_none());
+
+    let view = svc
+        .list_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|v| v.id == oauth.id)
+        .unwrap();
+    assert_eq!(view.auth_kind, AuthKind::Oauth2);
+    assert!(!view.smtp.as_ref().unwrap().has_password);
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+
+    let transport = FakeTransport::delivered();
+    let append = FakeAppend::ok();
+    let mail = MailSendService {
+        transport: Arc::new(transport.clone()),
+        secrets: secrets.clone(),
+        accounts: AccountRepo::new(env.pool.clone()),
+        mailboxes: MailboxRepo::new(env.pool.clone()),
+        append: Arc::new(append.clone()),
+    };
+    let err = mail.smtp_setup(&oauth.id).await.unwrap_err();
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    assert_eq!(transport.call_count(), 0);
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+
+    let sync_probe = FakeProbe::returning(default_folders());
+    let sync = SyncService::new(
+        Arc::new(sync_probe.clone()),
+        Arc::new(RefreshFetcher::with_sent(1)),
+        secrets.clone(),
+        BlobStore::open(env.data_dir()).unwrap(),
+        AccountRepo::new(env.pool.clone()),
+        MailboxRepo::new(env.pool.clone()),
+        MessageRepo::new(env.pool.clone()),
+    );
+    let err = sync.sync_account(&oauth.id, |_| {}).await.unwrap_err();
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+    assert_eq!(sync_probe.call_count(), 0);
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+
+    MailboxRepo::new(env.pool.clone())
+        .create(&NewMailbox {
+            account_id: oauth.id.clone(),
+            remote_key: "Drafts".into(),
+            name: "Черновики".into(),
+            role: "drafts".into(),
+            delimiter: Some("/".into()),
+            uid_validity: None,
+            uid_next: None,
+            last_uid: None,
+            modseq: None,
+            flags_synced_modseq: None,
+            last_sync_at: None,
+            total_count: 0,
+            unread_count: 0,
+        })
+        .await
+        .unwrap();
+    let draft_append = DraftAppendFake::ok();
+    let delete = DeleteSpy::default();
+    let drafts = DraftService::new(
+        Arc::new(env.pool.clone()),
+        AccountRepo::new(env.pool.clone()),
+        MailboxRepo::new(env.pool.clone()),
+        secrets.clone(),
+        Arc::new(draft_append.clone()),
+        Arc::new(delete.clone()),
+    );
+    let draft = drafts
+        .save(&oauth.id, None, draft_content("OAuth", false))
+        .await
+        .unwrap();
+    let state = drafts.sync_to_server(&draft.id).await.unwrap();
+    match state {
+        DraftSyncState::LocalOnly { reason } => {
+            assert!(reason.contains("oauth2"), "{reason}");
+        }
+        other => panic!("неожиданное состояние черновика: {other:?}"),
+    }
+    assert!(draft_append.calls.lock().unwrap().is_empty());
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+
+    svc.delete_account(&oauth.id).await.unwrap();
+    assert!(secrets.read_keys().is_empty(), "{:?}", secrets.read_keys());
+    assert_eq!(
+        secrets
+            .peek(oauth.oauth_secret_ref.as_deref().unwrap())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        secrets.peek(&oauth.secret_ref).unwrap(),
+        Some("not-a-password".into())
+    );
+    assert_eq!(
+        secrets
+            .peek(oauth.smtp_secret_ref.as_deref().unwrap())
+            .unwrap(),
+        Some("not-smtp-password".into())
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn password_account_keeps_password_secret_ref_and_connects() {
+    let env = TempEnv::new("password-secret-ref").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let probe = FakeProbe::returning(default_folders());
+    let svc = service(&env.pool, &probe, &secrets);
+    let view = svc.add_account(&sample_input()).await.unwrap();
+    assert_eq!(view.auth_kind, AuthKind::Password);
+
+    let record = AccountRepo::new(env.pool.clone())
+        .get(&view.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.secret_ref, format!("rustmail:{}", view.id));
+    assert_eq!(
+        secrets.get(&record.secret_ref).unwrap().as_deref(),
+        Some(PASSWORD)
+    );
+    assert_eq!(probe.call_count(), 1);
+
+    let refreshed = svc.refresh_mailboxes(&view.id).await.unwrap();
+    assert_eq!(refreshed.auth_kind, AuthKind::Password);
+    assert_eq!(probe.call_count(), 2);
+    env.cleanup().await;
+}
+
+// ---- OAuth Infrastructure: token manager, очередь удаления секретов, flow ----
+
+type SecretSetHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct ControllableSecrets {
+    items: Mutex<HashMap<String, String>>,
+    deleted: Mutex<Vec<String>>,
+    fail_set_prefix: Mutex<Option<String>>,
+    fail_delete_prefix: Mutex<Option<String>>,
+    on_set: Mutex<Option<SecretSetHook>>,
+}
+
+impl ControllableSecrets {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&self, key: &str, value: &str) {
+        self.items
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), value.to_string());
+    }
+
+    fn peek(&self, key: &str) -> Option<String> {
+        self.items.lock().unwrap().get(key).cloned()
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.items.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+
+    fn fail_set(&self, prefix: &str) {
+        *self.fail_set_prefix.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    fn clear_fail_set(&self) {
+        *self.fail_set_prefix.lock().unwrap() = None;
+    }
+
+    fn fail_delete(&self, prefix: &str) {
+        *self.fail_delete_prefix.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    fn clear_fail_delete(&self) {
+        *self.fail_delete_prefix.lock().unwrap() = None;
+    }
+
+    fn on_set(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *self.on_set.lock().unwrap() = Some(Arc::new(hook));
+    }
+}
+
+impl SecretStore for ControllableSecrets {
+    fn set(&self, key: &str, secret: &str) -> rustmail_core::CoreResult<()> {
+        if self
+            .fail_set_prefix
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|prefix| key.starts_with(prefix))
+        {
+            return Err(CoreError::Secret("injected set failure".into()));
+        }
+        self.insert(key, secret);
+        let hook = self.on_set.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(key);
+        }
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> rustmail_core::CoreResult<Option<String>> {
+        Ok(self.peek(key))
+    }
+
+    fn delete(&self, key: &str) -> rustmail_core::CoreResult<()> {
+        if self
+            .fail_delete_prefix
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|prefix| key.starts_with(prefix))
+        {
+            return Err(CoreError::Secret("injected delete failure".into()));
+        }
+        self.items.lock().unwrap().remove(key);
+        self.deleted.lock().unwrap().push(key.to_string());
+        Ok(())
+    }
+}
+
+type FakeExchange = (
+    Result<TokenSet, TokenError>,
+    Result<UserIdentity, TokenError>,
+);
+
+const TEST_GOOGLE_CLIENT_ID: &str = "123-abc.apps.googleusercontent.com";
+
+struct FakeOAuthBackend {
+    client_id: &'static str,
+    exchanges: Mutex<VecDeque<FakeExchange>>,
+    refresh_responses: Mutex<Vec<(String, Result<TokenSet, TokenError>)>>,
+    current_identity: Mutex<Result<UserIdentity, TokenError>>,
+    refresh_calls: Mutex<Vec<String>>,
+}
+
+impl FakeOAuthBackend {
+    fn with_exchanges(exchanges: Vec<FakeExchange>) -> Self {
+        Self {
+            client_id: TEST_GOOGLE_CLIENT_ID,
+            exchanges: Mutex::new(exchanges.into()),
+            refresh_responses: Mutex::new(Vec::new()),
+            current_identity: Mutex::new(Err(TokenError::Protocol)),
+            refresh_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_refresh(responses: Vec<(String, Result<TokenSet, TokenError>)>) -> Self {
+        Self {
+            client_id: TEST_GOOGLE_CLIENT_ID,
+            exchanges: Mutex::new(VecDeque::new()),
+            refresh_responses: Mutex::new(responses),
+            current_identity: Mutex::new(Err(TokenError::Protocol)),
+            refresh_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn refresh_calls(&self) -> Vec<String> {
+        self.refresh_calls.lock().unwrap().clone()
+    }
+}
+
+impl OAuthBackend for FakeOAuthBackend {
+    fn client_id(&self) -> &str {
+        self.client_id
+    }
+
+    fn exchange_code<'a>(
+        &'a self,
+        _code: &'a str,
+        _verifier: &'a str,
+        _redirect_uri: &'a str,
+    ) -> BoxFuture<'a, Result<TokenSet, TokenFailure>> {
+        let (tokens_result, identity) = self
+            .exchanges
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or((Err(TokenError::Protocol), Err(TokenError::Protocol)));
+        *self.current_identity.lock().unwrap() = identity;
+        Box::pin(async move { tokens_result.map_err(TokenFailure::from) })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        refresh_token: &'a str,
+    ) -> BoxFuture<'a, Result<TokenSet, TokenError>> {
+        self.refresh_calls
+            .lock()
+            .unwrap()
+            .push(refresh_token.to_string());
+        let result = self
+            .refresh_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(token, _)| token == refresh_token)
+            .map(|(_, response)| response.clone())
+            .unwrap_or(Err(TokenError::InvalidGrant));
+        Box::pin(async move { result })
+    }
+
+    fn user_identity<'a>(
+        &'a self,
+        _access_token: &'a str,
+    ) -> BoxFuture<'a, Result<UserIdentity, TokenFailure>> {
+        let result = self.current_identity.lock().unwrap().clone();
+        Box::pin(async move { result.map_err(TokenFailure::from) })
+    }
+}
+
+fn oauth_record(id: &str, subject: &str, email: &str, version: i64) -> AccountRecord {
+    let mut record = sample_account(id);
+    record.kind = "gmail".into();
+    record.email = email.to_string();
+    record.auth_kind = AuthKind::Oauth2;
+    record.oauth_provider = Some(OAuthProvider::Google);
+    record.oauth_subject = Some(subject.to_string());
+    record.oauth_secret_ref = Some(oauth_secret_ref(id, version));
+    record.oauth_secret_version = Some(version);
+    record.oauth_status = OAuthStatus::Active;
+    record
+}
+
+fn oauth_account_service(env: &TempEnv, secrets: Arc<dyn SecretStore>) -> AccountService {
+    AccountService::new(
+        Arc::new(FakeProbe::returning(default_folders())),
+        secrets,
+        AccountRepo::new(env.pool.clone()),
+        MailboxRepo::new(env.pool.clone()),
+    )
+}
+
+fn tokens(access: &str, refresh: Option<&str>, expires_at: Option<i64>) -> TokenSet {
+    TokenSet {
+        access_token: access.to_string(),
+        refresh_token: refresh.map(str::to_string),
+        granted_scopes: None,
+        expires_at,
+    }
+}
+
+async fn wait_until_version(repo: &AccountRepo, id: &str, version: i64) {
+    for _ in 0..200 {
+        if repo
+            .get(id)
+            .await
+            .unwrap()
+            .is_some_and(|record| record.oauth_secret_version == Some(version))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("версия секрета не стала {version}");
+}
+
+#[tokio::test]
+async fn explicit_refresh_scope_loss_revokes_confirmed_write_mode() {
+    use rustmail_core::domain::account::GmailPermission;
+    let env = TempEnv::new("gmail-scope-loss").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let mut record = oauth_record("gmail-scope-loss", "sub", "owner@example.com", 1);
+    record.kind = "gmail".into();
+    repo.create(&record).await.unwrap();
+    repo.set_gmail_permission(&record.id, GmailPermission::ReadWrite)
+        .await
+        .unwrap();
+    secrets.insert(&oauth_secret_ref(&record.id, 1), "refresh-current");
+    let mut refreshed = tokens(
+        "access-read",
+        None,
+        Some(rustmail_core::services::oauth::now_unix() + 3600),
+    );
+    refreshed.granted_scopes = Some(vec!["https://www.googleapis.com/auth/gmail.readonly".into()]);
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-current".into(),
+        Ok(refreshed),
+    )]));
+    let manager = TokenManager::new(backend, secrets, repo.clone());
+    manager
+        .access_token(
+            &record.id,
+            rustmail_core::services::oauth::token_manager::Resource::Gmail,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.gmail_permission(&record.id).await.unwrap(),
+        GmailPermission::Unknown
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_rotation_serializes_two_concurrent_requests() {
+    let env = TempEnv::new("oauth-rot-concurrent").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-rot-1";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    secrets.insert(&v1, "refresh-1");
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-1".into(),
+        Ok(tokens("access-2", Some("refresh-2"), Some(now + 3600))),
+    )]));
+    let tm = Arc::new(TokenManager::new(
+        backend.clone(),
+        secrets.clone(),
+        repo.clone(),
+    ));
+
+    let first = tokio::spawn({
+        let tm = tm.clone();
+        let id = id.to_string();
+        async move {
+            tm.access_token(
+                &id,
+                rustmail_core::services::oauth::token_manager::Resource::Gmail,
+            )
+            .await
+        }
+    });
+    let second = tokio::spawn({
+        let tm = tm.clone();
+        let id = id.to_string();
+        async move {
+            tm.access_token(
+                &id,
+                rustmail_core::services::oauth::token_manager::Resource::Gmail,
+            )
+            .await
+        }
+    });
+    assert_eq!(first.await.unwrap().unwrap(), "access-2");
+    assert_eq!(second.await.unwrap().unwrap(), "access-2");
+    assert_eq!(backend.refresh_calls(), vec!["refresh-1".to_string()]);
+    let record = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(2));
+    assert_eq!(
+        record.oauth_secret_ref.as_deref(),
+        Some(oauth_secret_ref(id, 2).as_str())
+    );
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(id, 2)).as_deref(),
+        Some("refresh-2")
+    );
+    assert_eq!(secrets.peek(&v1), None);
+    assert!(secrets.deleted().contains(&v1));
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_rotation_finishes_after_caller_is_cancelled() {
+    let env = TempEnv::new("oauth-rot-cancel").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-rot-cancel";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    let v2 = oauth_secret_ref(id, 2);
+    secrets.insert(&v1, "refresh-1");
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-1".into(),
+        Ok(tokens("access-2", Some("refresh-2"), Some(now + 3600))),
+    )]));
+    let tm = Arc::new(TokenManager::new(
+        backend.clone(),
+        secrets.clone(),
+        repo.clone(),
+    ));
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let hook_v2 = v2.clone();
+    secrets.on_set(move |key| {
+        if key == hook_v2 {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let caller = tokio::spawn({
+        let tm = tm.clone();
+        let id = id.to_string();
+        async move {
+            tm.access_token(
+                &id,
+                rustmail_core::services::oauth::token_manager::Resource::Gmail,
+            )
+            .await
+        }
+    });
+    entered_rx.await.unwrap();
+    caller.abort();
+    let _ = caller.await;
+    release_tx.send(()).unwrap();
+
+    wait_until_version(&repo, id, 2).await;
+    assert_eq!(secrets.peek(&v2).as_deref(), Some("refresh-2"));
+    assert_eq!(secrets.peek(&v1), None);
+    assert!(secrets.deleted().contains(&v1));
+
+    let cached = tm
+        .access_token(
+            id,
+            rustmail_core::services::oauth::token_manager::Resource::Gmail,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached, "access-2");
+    assert_eq!(backend.refresh_calls().len(), 1);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn refresh_rotation_set_failure_keeps_old_secret() {
+    let env = TempEnv::new("oauth-rot-set-fail").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-rot-setfail";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    let v2 = oauth_secret_ref(id, 2);
+    secrets.insert(&v1, "refresh-1");
+    secrets.fail_set(&v2);
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-1".into(),
+        Ok(tokens("access-2", Some("refresh-2"), Some(now - 10))),
+    )]));
+    let tm = TokenManager::new(backend.clone(), secrets.clone(), repo.clone());
+
+    let err = tm
+        .access_token(
+            id,
+            rustmail_core::services::oauth::token_manager::Resource::Gmail,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::Storage)),
+        "{err:?}"
+    );
+    let record = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(1));
+    assert_eq!(secrets.peek(&v1).as_deref(), Some("refresh-1"));
+    assert_eq!(secrets.peek(&v2), None);
+    assert!(!secrets.deleted().contains(&v1));
+
+    // После восстановления SecretStore ротация проходит повторно.
+    secrets.clear_fail_set();
+    assert_eq!(
+        tm.access_token(
+            id,
+            rustmail_core::services::oauth::token_manager::Resource::Gmail
+        )
+        .await
+        .unwrap(),
+        "access-2"
+    );
+    let record = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(2));
+    assert_eq!(secrets.peek(&v2).as_deref(), Some("refresh-2"));
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_rotation_saves_secret_before_cas_and_keeps_winner_secret() {
+    let env = TempEnv::new("oauth-rot-cas").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-rot-cas";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    let v2 = oauth_secret_ref(id, 2);
+    secrets.insert(&v1, "refresh-1");
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![
+        (
+            "refresh-1".into(),
+            Ok(tokens("access-2", Some("refresh-2"), Some(now - 10))),
+        ),
+        (
+            "winner-refresh-2".into(),
+            Ok(tokens("access-winner", None, Some(now + 3600))),
+        ),
+    ]));
+    let tm = Arc::new(TokenManager::new(
+        backend.clone(),
+        secrets.clone(),
+        repo.clone(),
+    ));
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let hook_v2 = v2.clone();
+    secrets.on_set(move |key| {
+        if key == hook_v2 {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let caller = tokio::spawn({
+        let tm = tm.clone();
+        let id = id.to_string();
+        async move {
+            tm.access_token(
+                &id,
+                rustmail_core::services::oauth::token_manager::Resource::Gmail,
+            )
+            .await
+        }
+    });
+    entered_rx.await.unwrap();
+    // Новый refresh token уже записан в SecretStore, а БД ещё указывает на v1:
+    // публикация ссылки происходит только после сохранения секрета.
+    assert_eq!(secrets.peek(&v2).as_deref(), Some("refresh-2"));
+    assert_eq!(
+        repo.get(id).await.unwrap().unwrap().oauth_secret_version,
+        Some(1)
+    );
+    // Другой писатель выигрывает гонку за ту же версию v2 со своим секретом.
+    secrets.insert(&v2, "winner-refresh-2");
+    assert!(repo.switch_oauth_secret(id, &v1, 1, &v2, 2).await.unwrap());
+    secrets.delete(&v1).unwrap();
+    release_tx.send(()).unwrap();
+
+    let err = caller.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::Storage)),
+        "{err:?}"
+    );
+    // Проигравший CAS не удаляет ключ, на который уже ссылается аккаунт.
+    assert_eq!(secrets.peek(&v2).as_deref(), Some("winner-refresh-2"));
+    let ok = tm
+        .access_token(
+            id,
+            rustmail_core::services::oauth::token_manager::Resource::Gmail,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok, "access-winner");
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_rotation_discards_new_secret_when_account_deleted_mid_rotation() {
+    let env = TempEnv::new("oauth-rot-delete").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-rot-del";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    let v2 = oauth_secret_ref(id, 2);
+    secrets.insert(&v1, "refresh-1");
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-1".into(),
+        Ok(tokens("access-2", Some("refresh-2"), Some(now + 3600))),
+    )]));
+    let tm = Arc::new(TokenManager::new(
+        backend.clone(),
+        secrets.clone(),
+        repo.clone(),
+    ));
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let hook_v2 = v2.clone();
+    secrets.on_set(move |key| {
+        if key == hook_v2 {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let caller = tokio::spawn({
+        let tm = tm.clone();
+        let id = id.to_string();
+        async move {
+            tm.access_token(
+                &id,
+                rustmail_core::services::oauth::token_manager::Resource::Gmail,
+            )
+            .await
+        }
+    });
+    entered_rx.await.unwrap();
+    let service = oauth_account_service(&env, secrets.clone());
+    service.delete_account(id).await.unwrap();
+    assert!(repo.get(id).await.unwrap().is_none());
+    assert_eq!(secrets.peek(&v1), None);
+    assert!(repo.pending_secret_deletions().await.unwrap().is_empty());
+    release_tx.send(()).unwrap();
+
+    let err = caller.await.unwrap().unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+    assert_eq!(secrets.peek(&v2), None);
+    assert!(secrets.keys().is_empty(), "{:?}", secrets.keys());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn refresh_after_rotation_uses_new_token_not_old() {
+    let env = TempEnv::new("oauth-rot-next").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-rot-next";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    secrets.insert(&v1, "refresh-1");
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![
+        (
+            "refresh-1".into(),
+            Ok(tokens("access-2", Some("refresh-2"), Some(now - 60))),
+        ),
+        (
+            "refresh-2".into(),
+            Ok(tokens("access-3", None, Some(now + 3600))),
+        ),
+    ]));
+    let tm = TokenManager::new(backend.clone(), secrets.clone(), repo.clone());
+    let resource = rustmail_core::services::oauth::token_manager::Resource::Gmail;
+    assert_eq!(tm.access_token(id, resource).await.unwrap(), "access-2");
+    assert_eq!(tm.access_token(id, resource).await.unwrap(), "access-3");
+    assert_eq!(
+        backend.refresh_calls(),
+        vec!["refresh-1".to_string(), "refresh-2".to_string()]
+    );
+    assert_eq!(
+        backend
+            .refresh_calls()
+            .iter()
+            .filter(|token| *token == "refresh-1")
+            .count(),
+        1
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_secret_queue_retries_after_credential_manager_failure_and_restart() {
+    let env = TempEnv::new("oauth-queue-retry").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-queue-1";
+    repo.create(&oauth_record(id, "sub-1", "u@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let v1 = oauth_secret_ref(id, 1);
+    secrets.insert(&v1, "refresh-1");
+    let other = oauth_record("acc-queue-other", "sub-2", "o@example.com", 1);
+    repo.create(&other).await.unwrap();
+    let other_key = oauth_secret_ref(&other.id, 1);
+    secrets.insert(&other_key, "refresh-other");
+
+    secrets.fail_delete(&v1);
+    let service = oauth_account_service(&env, secrets.clone());
+    service.delete_account(id).await.unwrap();
+    assert!(repo.get(id).await.unwrap().is_none());
+    assert_eq!(secrets.peek(&v1).as_deref(), Some("refresh-1"));
+    assert_eq!(
+        repo.pending_secret_deletions().await.unwrap(),
+        vec![(v1.clone(), id.to_string())]
+    );
+
+    // Ошибка Credential Manager: запись остаётся в очереди для повтора.
+    assert_eq!(service.retry_pending_secret_deletions().await.unwrap(), 0);
+    assert_eq!(secrets.peek(&v1).as_deref(), Some("refresh-1"));
+    assert_eq!(repo.pending_secret_deletions().await.unwrap().len(), 1);
+
+    // Перезапуск приложения: новый экземпляр сервиса видит ту же очередь.
+    secrets.clear_fail_delete();
+    let restarted = oauth_account_service(&env, secrets.clone());
+    assert_eq!(restarted.retry_pending_secret_deletions().await.unwrap(), 1);
+    assert_eq!(secrets.peek(&v1), None);
+    assert!(repo.pending_secret_deletions().await.unwrap().is_empty());
+    // Повторная обработка очереди идемпотентна и не трогает чужие секреты.
+    assert_eq!(restarted.retry_pending_secret_deletions().await.unwrap(), 0);
+    assert_eq!(secrets.peek(&other_key).as_deref(), Some("refresh-other"));
+    let err = restarted.delete_account(id).await.unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+    assert_eq!(secrets.peek(&other_key).as_deref(), Some("refresh-other"));
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_secret_queue_rejects_foreign_and_unknown_keys() {
+    let env = TempEnv::new("oauth-queue-forged").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let a = oauth_record("acc-a", "sub-a", "a@example.com", 1);
+    let c = oauth_record("acc-c", "sub-c", "c@example.com", 1);
+    let password = sample_account("acc-password");
+    repo.create(&a).await.unwrap();
+    repo.create(&c).await.unwrap();
+    repo.create(&password).await.unwrap();
+    let a_key = oauth_secret_ref(&a.id, 1);
+    let c_key = oauth_secret_ref(&c.id, 1);
+    let password_key = password.secret_ref.clone();
+    secrets.insert(&a_key, "refresh-a");
+    secrets.insert(&c_key, "refresh-c");
+    secrets.insert(&password_key, "password-secret");
+
+    // Поддельные/некорректные записи очереди с account_id = acc-a.
+    repo.enqueue_secret_deletion(&password_key, &a.id, 1)
+        .await
+        .unwrap();
+    repo.enqueue_secret_deletion(&c_key, &a.id, 2)
+        .await
+        .unwrap();
+    repo.enqueue_secret_deletion("rustmail:acc-a", &a.id, 3)
+        .await
+        .unwrap();
+    repo.enqueue_secret_deletion("rustmail-oauth:acc-a:v0", &a.id, 4)
+        .await
+        .unwrap();
+    repo.enqueue_secret_deletion("rustmail-oauth:acc-a:v01", &a.id, 5)
+        .await
+        .unwrap();
+    // Единственная корректная запись — ключ OAuth-секрета самого acc-a.
+    repo.enqueue_secret_deletion(&a_key, &a.id, 6)
+        .await
+        .unwrap();
+
+    let service = oauth_account_service(&env, secrets.clone());
+    assert_eq!(service.retry_pending_secret_deletions().await.unwrap(), 1);
+    assert_eq!(secrets.peek(&a_key), None);
+    assert_eq!(secrets.peek(&c_key).as_deref(), Some("refresh-c"));
+    assert_eq!(
+        secrets.peek(&password_key).as_deref(),
+        Some("password-secret")
+    );
+    assert_eq!(repo.pending_secret_deletions().await.unwrap().len(), 5);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_delete_rejects_foreign_secret_ref_and_rolls_back() {
+    let env = TempEnv::new("oauth-delete-forged").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let mut a = oauth_record("acc-forged", "sub-f", "f@example.com", 1);
+    let victim_key = oauth_secret_ref("acc-victim", 1);
+    a.oauth_secret_ref = Some(victim_key.clone());
+    repo.create(&a).await.unwrap();
+    secrets.insert(&victim_key, "victim-refresh");
+
+    let service = oauth_account_service(&env, secrets.clone());
+    let err = service.delete_account(&a.id).await.unwrap_err();
+    assert!(matches!(err, CoreError::Integrity(_)), "{err:?}");
+    assert!(repo.get(&a.id).await.unwrap().is_some());
+    assert_eq!(secrets.peek(&victim_key).as_deref(), Some("victim-refresh"));
+    assert!(repo.pending_secret_deletions().await.unwrap().is_empty());
+
+    // Защита на уровне репозитория: чужой/некорректный ключ откатывает удаление.
+    secrets.insert(&oauth_secret_ref(&a.id, 1), "own-refresh");
+    let err = repo
+        .delete_with_secret_tombstone(&a.id, 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Integrity(_)), "{err:?}");
+    assert!(repo.get(&a.id).await.unwrap().is_some());
+    assert_eq!(secrets.peek(&victim_key).as_deref(), Some("victim-refresh"));
+    assert!(repo.pending_secret_deletions().await.unwrap().is_empty());
+    env.cleanup().await;
+}
+
+async fn send_callback(redirect_uri: &str, query: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authority = redirect_uri
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let request =
+        format!("GET /callback?{query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+}
+
+async fn flow_service(
+    env: &TempEnv,
+    secrets: Arc<dyn SecretStore>,
+    backend: Arc<FakeOAuthBackend>,
+) -> Arc<OAuthService<FakeOAuthBackend>> {
+    Arc::new(OAuthService::new(
+        backend,
+        AccountRepo::new(env.pool.clone()),
+        secrets,
+    ))
+}
+
+fn exchange_ok(access: &str, refresh: &str, identity: UserIdentity) -> FakeExchange {
+    (
+        Ok(tokens(
+            access,
+            Some(refresh),
+            Some(rustmail_core::services::oauth::now_unix() + 3600),
+        )),
+        Ok(identity),
+    )
+}
+
+#[tokio::test]
+async fn oauth_flow_without_client_id_is_not_configured_before_listener_starts() {
+    let env = TempEnv::new("oauth-flow-no-client-id").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let mut backend = FakeOAuthBackend::with_exchanges(vec![exchange_ok(
+        "access-never",
+        "refresh-never",
+        UserIdentity {
+            subject: "sub-never".into(),
+            email: "never@example.com".into(),
+        },
+    )]);
+    backend.client_id = "";
+    let service = flow_service(&env, secrets.clone(), Arc::new(backend)).await;
+    let err = service.begin_gmail().await.expect_err("must fail");
+    assert!(matches!(err, CoreError::OAuth(OAuthError::NotConfigured)));
+    assert_eq!(
+        err.to_string(),
+        "ошибка OAuth: OAuth не настроен: не задан client_id"
+    );
+    assert!(AccountRepo::new(env.pool.clone())
+        .list()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(secrets.keys().is_empty());
+}
+
+#[tokio::test]
+async fn oauth_flow_authorization_url_uses_backend_client_id_pkce_s256_and_state() {
+    let env = TempEnv::new("oauth-flow-auth-url").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![exchange_ok(
+        "access-url",
+        "refresh-url",
+        UserIdentity {
+            subject: "sub-url".into(),
+            email: "url@example.com".into(),
+        },
+    )]));
+    let service = flow_service(&env, secrets, backend).await;
+    let connect = service.begin_gmail().await.unwrap();
+    let start = &connect.start;
+    let url = url::Url::parse(&start.authorization_url).unwrap();
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(
+        params.get("client_id").map(|v| v.as_ref()),
+        Some(TEST_GOOGLE_CLIENT_ID)
+    );
+    assert_eq!(
+        params.get("code_challenge_method").map(|v| v.as_ref()),
+        Some("S256")
+    );
+    assert!(params.get("code_challenge").is_some_and(|v| !v.is_empty()));
+    assert!(params.get("state").is_some_and(|v| !v.is_empty()));
+    assert_eq!(
+        params.get("state").map(|v| v.as_ref()),
+        Some(start.csrf_state.as_str())
+    );
+    assert_eq!(
+        params.get("redirect_uri").map(|v| v.as_ref()),
+        Some(connect.redirect_uri.as_str())
+    );
+    assert_eq!(
+        params.get("access_type").map(|v| v.as_ref()),
+        Some("offline")
+    );
+    assert_eq!(
+        params.get("prompt").map(|v| v.as_ref()),
+        Some("select_account consent")
+    );
+    let scopes: Vec<&str> = params
+        .get("scope")
+        .map(|v| v.split(' ').collect())
+        .unwrap_or_default();
+    assert_eq!(
+        scopes,
+        vec![
+            "openid",
+            "email",
+            "profile",
+            "https://www.googleapis.com/auth/gmail.readonly"
+        ]
+    );
+    assert!(!scopes.iter().any(|scope| scope.contains("gmail.modify")));
+    assert!(!params.contains_key("client_secret"));
+    let debug = format!("{connect:?}");
+    assert!(!debug.contains(&start.pkce_verifier));
+    assert!(!debug.contains(&start.csrf_state));
+}
+
+#[tokio::test]
+async fn oauth_flow_identifies_account_by_oidc_sub_and_relinks_on_email_change() {
+    let env = TempEnv::new("oauth-flow-sub").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_ok(
+            "access-1",
+            "refresh-1",
+            UserIdentity {
+                subject: "109876543210".into(),
+                email: "first@example.com".into(),
+            },
+        ),
+        exchange_ok(
+            "access-2",
+            "refresh-2",
+            UserIdentity {
+                subject: "109876543210".into(),
+                email: "renamed@example.com".into(),
+            },
+        ),
+        (
+            Ok(tokens(
+                "access-3",
+                None,
+                Some(rustmail_core::services::oauth::now_unix() + 3600),
+            )),
+            Ok(UserIdentity {
+                subject: "109876543210".into(),
+                email: "renamed@example.com".into(),
+            }),
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+
+    let start = service.begin_gmail().await.unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.finish_gmail(start, cancel_rx).await }
+    });
+    send_callback(&redirect, &format!("code=code-1&state={state}")).await;
+    let connected = task.await.unwrap().unwrap();
+    assert_eq!(connected.email, "first@example.com");
+    assert_eq!(
+        secrets
+            .peek(&oauth_secret_ref(&connected.account_id, 1))
+            .as_deref(),
+        Some("refresh-1")
+    );
+
+    // Повторный вход тем же Google-аккаунтом после смены email: аккаунт тот
+    // же (идентификатор — sub), email обновляется, refresh token ротируется.
+    let start = service.begin_gmail().await.unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.finish_gmail(start, cancel_rx).await }
+    });
+    send_callback(&redirect, &format!("code=code-2&state={state}")).await;
+    let reconnected = task.await.unwrap().unwrap();
+    assert_eq!(reconnected.account_id, connected.account_id);
+    assert_eq!(reconnected.email, "renamed@example.com");
+
+    let repo = AccountRepo::new(env.pool.clone());
+    assert_eq!(repo.list().await.unwrap().len(), 1);
+    let record = repo.get(&connected.account_id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_subject.as_deref(), Some("109876543210"));
+    assert_eq!(record.email, "renamed@example.com");
+    assert_eq!(record.oauth_secret_version, Some(2));
+    assert_eq!(
+        secrets
+            .peek(&oauth_secret_ref(&connected.account_id, 2))
+            .as_deref(),
+        Some("refresh-2")
+    );
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&connected.account_id, 1)),
+        None
+    );
+
+    // Повторное согласие может не вернуть новый refresh token: старый
+    // действующий секрет и его версия должны сохраниться.
+    let start = service
+        .begin_gmail_consent(&connected.account_id)
+        .await
+        .unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let account_id = connected.account_id.clone();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .finish_gmail_reauth(&account_id, start, cancel_rx)
+                .await
+        }
+    });
+    send_callback(&redirect, &format!("code=code-3&state={state}")).await;
+    assert_eq!(
+        task.await.unwrap().unwrap().account_id,
+        connected.account_id
+    );
+    let record = repo.get(&connected.account_id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(2));
+    assert_eq!(
+        secrets
+            .peek(&oauth_secret_ref(&connected.account_id, 2))
+            .as_deref(),
+        Some("refresh-2")
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn gmail_write_consent_persists_only_confirmed_scope() {
+    use rustmail_core::domain::account::GmailPermission;
+    let env = TempEnv::new("gmail-write-consent").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let mut existing = oauth_record("gmail-write", "owner-sub", "owner@example.com", 1);
+    existing.kind = "gmail".into();
+    repo.create(&existing).await.unwrap();
+    let v1 = oauth_secret_ref(&existing.id, 1);
+    secrets.set(&v1, "refresh-old").unwrap();
+    repo.set_gmail_permission(&existing.id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    let identity = UserIdentity {
+        subject: "owner-sub".into(),
+        email: "owner@example.com".into(),
+    };
+    let full_scopes = vec![
+        "openid".into(),
+        "email".into(),
+        "profile".into(),
+        "https://www.googleapis.com/auth/gmail.modify".into(),
+    ];
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        (
+            Ok(TokenSet {
+                access_token: "access-no-scopes".into(),
+                refresh_token: Some("refresh-ignored".into()),
+                granted_scopes: None,
+                expires_at: None,
+            }),
+            Ok(identity.clone()),
+        ),
+        (
+            Ok(TokenSet {
+                access_token: "access-write".into(),
+                refresh_token: Some("refresh-new".into()),
+                granted_scopes: Some(full_scopes.clone()),
+                expires_at: None,
+            }),
+            Ok(identity.clone()),
+        ),
+        (
+            Ok(TokenSet {
+                access_token: "access-incomplete".into(),
+                refresh_token: Some("refresh-ignored".into()),
+                granted_scopes: Some(vec!["openid".into(), "email".into(), "profile".into()]),
+                expires_at: None,
+            }),
+            Ok(identity.clone()),
+        ),
+        (
+            Ok(TokenSet {
+                access_token: "access-no-refresh".into(),
+                refresh_token: None,
+                granted_scopes: Some(full_scopes),
+                expires_at: None,
+            }),
+            Ok(identity),
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+    for (index, expected) in [
+        Some(OAuthError::GmailWriteScopeRequired),
+        None,
+        Some(OAuthError::GmailWriteScopeRequired),
+        Some(OAuthError::GmailWriteRefreshRequired),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = service
+            .begin_gmail_write_consent(&existing.id)
+            .await
+            .unwrap();
+        let redirect = start.redirect_uri.clone();
+        let state = start.start.csrf_state.clone();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let id = existing.id.clone();
+        let runner = tokio::spawn({
+            let service = service.clone();
+            async move { service.finish_gmail_reauth(&id, start, cancel_rx).await }
+        });
+        send_callback(&redirect, &format!("code=write-{index}&state={state}")).await;
+        let result = runner.await.unwrap();
+        match expected {
+            None => assert_eq!(result.unwrap().account_id, existing.id),
+            Some(error) => assert!(
+                matches!(result, Err(CoreError::OAuth(actual)) if actual.code() == error.code())
+            ),
+        }
+        assert_eq!(
+            repo.gmail_permission(&existing.id).await.unwrap(),
+            if index == 0 {
+                GmailPermission::ReadOnly
+            } else {
+                GmailPermission::ReadWrite
+            }
+        );
+        assert_eq!(
+            repo.get(&existing.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .oauth_secret_version,
+            Some(if index == 0 { 1 } else { 2 })
+        );
+    }
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&existing.id, 2)).as_deref(),
+        Some("refresh-new")
+    );
+    let reopened = rustmail_core::db::open_and_migrate(&env.dir.join("rustmail.db"))
+        .await
+        .unwrap();
+    assert_eq!(
+        AccountRepo::new(reopened.clone())
+            .gmail_permission(&existing.id)
+            .await
+            .unwrap(),
+        GmailPermission::ReadWrite
+    );
+    reopened.close().await;
+    sqlx::query("CREATE TRIGGER block_gmail_permission BEFORE UPDATE ON gmail_permissions BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert!(repo
+        .switch_oauth_secret_with_permission(
+            &existing.id,
+            &oauth_secret_ref(&existing.id, 2),
+            2,
+            &oauth_secret_ref(&existing.id, 3),
+            3,
+            GmailPermission::ReadWrite,
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        repo.get(&existing.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .oauth_secret_version,
+        Some(2)
+    );
+    assert_eq!(
+        repo.gmail_permission(&existing.id).await.unwrap(),
+        GmailPermission::ReadWrite
+    );
+    env.cleanup().await;
+}
+
+async fn login_via_flow(
+    service: &Arc<OAuthService<FakeOAuthBackend>>,
+    code: &str,
+) -> rustmail_core::CoreResult<(String, String)> {
+    let start = service.begin_gmail().await?;
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.finish_gmail(start, cancel_rx).await }
+    });
+    send_callback(&redirect, &format!("code={code}&state={state}")).await;
+    let connected = task.await.unwrap()?;
+    Ok((connected.account_id, connected.email))
+}
+
+#[tokio::test]
+async fn oauth_flow_connects_multiple_google_accounts_and_reconnect_keeps_single_record() {
+    let env = TempEnv::new("oauth-flow-multi").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_ok(
+            "access-a1",
+            "refresh-a1",
+            UserIdentity {
+                subject: "sub-a".into(),
+                email: "a@example.com".into(),
+            },
+        ),
+        exchange_ok(
+            "access-b1",
+            "refresh-b1",
+            UserIdentity {
+                subject: "sub-b".into(),
+                email: "b@example.com".into(),
+            },
+        ),
+        exchange_ok(
+            "access-a2",
+            "refresh-a2",
+            UserIdentity {
+                subject: "sub-a".into(),
+                email: "a@example.com".into(),
+            },
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+
+    let (id_a, email_a) = login_via_flow(&service, "code-a1").await.unwrap();
+    assert_eq!(email_a, "a@example.com");
+    let (id_b, email_b) = login_via_flow(&service, "code-b1").await.unwrap();
+    assert_eq!(email_b, "b@example.com");
+    assert_ne!(id_a, id_b);
+
+    let repo = AccountRepo::new(env.pool.clone());
+    let records = repo.list().await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().any(|r| r.id == id_a
+        && r.oauth_subject.as_deref() == Some("sub-a")
+        && r.email == "a@example.com"));
+    assert!(records.iter().any(|r| r.id == id_b
+        && r.oauth_subject.as_deref() == Some("sub-b")
+        && r.email == "b@example.com"));
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id_a, 1)).as_deref(),
+        Some("refresh-a1")
+    );
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id_b, 1)).as_deref(),
+        Some("refresh-b1")
+    );
+
+    // Повторное подключение уже привязанного sub: та же запись, без дубликата;
+    // второй аккаунт и его токены не затронуты.
+    repo.set_gmail_permission(&id_a, GmailPermission::ReadWrite)
+        .await
+        .unwrap();
+    let (id_a_again, _) = login_via_flow(&service, "code-a2").await.unwrap();
+    assert_eq!(id_a_again, id_a);
+    // Повторное подключение запрашивает gmail.readonly; при отсутствии поля
+    // scope выдан ровно запрошенный набор, поэтому подтверждение write снимается
+    // до ReadOnly, а не сохраняется и не повышается.
+    assert_eq!(
+        repo.gmail_permission(&id_a).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(
+        repo.gmail_permission(&id_b).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(repo.list().await.unwrap().len(), 2);
+    let a = repo.get(&id_a).await.unwrap().unwrap();
+    assert_eq!(a.oauth_secret_version, Some(2));
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id_a, 2)).as_deref(),
+        Some("refresh-a2")
+    );
+    assert_eq!(secrets.peek(&oauth_secret_ref(&id_a, 1)), None);
+    let b = repo.get(&id_b).await.unwrap().unwrap();
+    assert_eq!(b.oauth_secret_version, Some(1));
+    assert_eq!(b.email, "b@example.com");
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id_b, 1)).as_deref(),
+        Some("refresh-b1")
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_flow_failed_new_account_insert_leaves_existing_account_untouched() {
+    let env = TempEnv::new("oauth-flow-email-conflict").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let existing = sample_account("acc-pass");
+    repo.create(&existing).await.unwrap();
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![exchange_ok(
+        "access-conflict",
+        "refresh-conflict",
+        UserIdentity {
+            subject: "sub-google-new".into(),
+            email: existing.email.clone(),
+        },
+    )]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+
+    let start = service.begin_gmail().await.unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.finish_gmail(start, cancel_rx).await }
+    });
+    send_callback(&redirect, &format!("code=code-conflict&state={state}")).await;
+    let err = task.await.unwrap().unwrap_err();
+    assert!(matches!(err, CoreError::Integrity(_)), "{err:?}");
+
+    // Конфликт по email существующего парольного аккаунта: аккаунт не создан,
+    // существующая запись не изменена, сиротский секрет удалён и не в очереди.
+    let records = repo.list().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, existing.id);
+    assert_eq!(records[0].auth_kind, AuthKind::Password);
+    assert_eq!(records[0].oauth_subject, None);
+    assert!(secrets.keys().is_empty());
+    assert!(repo.pending_secret_deletions().await.unwrap().is_empty());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_flow_denied_and_reauth_subject_mismatch_leave_account_untouched() {
+    let env = TempEnv::new("oauth-flow-guard").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let existing = oauth_record("acc-existing", "sub-owner", "owner@example.com", 1);
+    repo.create(&existing).await.unwrap();
+    let v1 = oauth_secret_ref(&existing.id, 1);
+    secrets.insert(&v1, "refresh-owner");
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![exchange_ok(
+        "access-x",
+        "refresh-intruder",
+        UserIdentity {
+            subject: "sub-intruder".into(),
+            email: "owner@example.com".into(),
+        },
+    )]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+
+    // Отказ пользователя: аккаунт не создаётся.
+    let start = service.begin_gmail().await.unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.finish_gmail(start, cancel_rx).await }
+    });
+    send_callback(&redirect, &format!("error=access_denied&state={state}")).await;
+    let err = task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::Denied)),
+        "{err:?}"
+    );
+    assert_eq!(repo.list().await.unwrap().len(), 1);
+
+    // Переавторизация чужим Google-аккаунтом с тем же email отклоняется:
+    // личность определяется sub, а не email.
+    let start = service.begin_gmail_reauth(&existing.id).await.unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let existing_id = existing.id.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .finish_gmail_reauth(&existing_id, start, cancel_rx)
+                .await
+        }
+    });
+    send_callback(&redirect, &format!("code=code-x&state={state}")).await;
+    let err = task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::CallbackInvalid)),
+        "{err:?}"
+    );
+    let record = repo.get(&existing.id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(1));
+    assert_eq!(record.email, "owner@example.com");
+    assert_eq!(secrets.peek(&v1).as_deref(), Some("refresh-owner"));
+    assert_eq!(secrets.peek(&oauth_secret_ref(&existing.id, 2)), None);
+    assert!(repo.pending_secret_deletions().await.unwrap().is_empty());
+    env.cleanup().await;
+}
+
+fn exchange_with_scopes(
+    access: &str,
+    refresh: Option<&str>,
+    scopes: Option<&[&str]>,
+    subject: &str,
+    email: &str,
+) -> FakeExchange {
+    let mut set = tokens(
+        access,
+        refresh,
+        Some(rustmail_core::services::oauth::now_unix() + 3600),
+    );
+    set.granted_scopes = scopes.map(|list| list.iter().map(|scope| scope.to_string()).collect());
+    (
+        Ok(set),
+        Ok(UserIdentity {
+            subject: subject.into(),
+            email: email.into(),
+        }),
+    )
+}
+
+const OIDC_SCOPES: &[&str] = &["openid", "email", "profile"];
+const READONLY_SCOPES: &[&str] = &[
+    "openid",
+    "email",
+    "profile",
+    "https://www.googleapis.com/auth/gmail.readonly",
+];
+const MODIFY_SCOPES: &[&str] = &[
+    "openid",
+    "email",
+    "profile",
+    "https://www.googleapis.com/auth/gmail.modify",
+];
+const GMAIL_RESOURCE: rustmail_core::services::oauth::token_manager::Resource =
+    rustmail_core::services::oauth::token_manager::Resource::Gmail;
+
+#[tokio::test]
+async fn oauth_first_connect_requests_readonly_and_persists_read_only_on_omitted_scope() {
+    let env = TempEnv::new("oauth-first-readonly").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_with_scopes(
+            "access-ro1",
+            Some("refresh-ro1"),
+            None,
+            "sub-ro",
+            "ro@example.com",
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend.clone()).await;
+
+    let start = service.begin_gmail().await.unwrap();
+    let url = url::Url::parse(&start.start.authorization_url).unwrap();
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    let scopes: Vec<&str> = params
+        .get("scope")
+        .map(|value| value.split(' ').collect())
+        .unwrap_or_default();
+    assert_eq!(scopes, READONLY_SCOPES);
+    assert!(!scopes.iter().any(|scope| scope.contains("gmail.modify")));
+    assert_eq!(
+        params.get("include_granted_scopes").map(|v| v.as_ref()),
+        Some("true")
+    );
+    drop(start);
+
+    let (id, email) = login_via_flow(&service, "code-ro1").await.unwrap();
+    assert_eq!(email, "ro@example.com");
+    let repo = AccountRepo::new(env.pool.clone());
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id, 1)).as_deref(),
+        Some("refresh-ro1")
+    );
+    // Токен, подтвердивший gmail.readonly, кладётся в Resource::Gmail и
+    // используется без refresh.
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-ro1"
+    );
+    assert!(backend.refresh_calls().is_empty());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_first_connect_with_explicit_readonly_grant_persists_read_only() {
+    let env = TempEnv::new("oauth-first-readonly-explicit").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_with_scopes(
+            "access-explicit",
+            Some("refresh-explicit"),
+            Some(READONLY_SCOPES),
+            "sub-explicit",
+            "explicit@example.com",
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+    let (id, _) = login_via_flow(&service, "code-explicit").await.unwrap();
+    let repo = AccountRepo::new(env.pool.clone());
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-explicit"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_first_connect_with_explicit_modify_grant_records_read_write() {
+    let env = TempEnv::new("oauth-first-modify-explicit").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_with_scopes(
+            "access-modify",
+            Some("refresh-modify"),
+            Some(MODIFY_SCOPES),
+            "sub-modify",
+            "modify@example.com",
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+    let (id, _) = login_via_flow(&service, "code-modify").await.unwrap();
+    let repo = AccountRepo::new(env.pool.clone());
+    // Явно выданный gmail.modify в token response подтверждает write; запрос
+    // при этом остаётся read-only.
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::ReadWrite
+    );
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-modify"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_first_connect_with_oidc_only_grant_never_caches_gmail_token() {
+    let env = TempEnv::new("oauth-first-oidc-only").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_with_scopes(
+            "access-oidc-only",
+            Some("refresh-oidc-only"),
+            Some(OIDC_SCOPES),
+            "sub-oidc",
+            "oidc@example.com",
+        ),
+        exchange_with_scopes(
+            "access-after-consent",
+            Some("refresh-after-consent"),
+            Some(READONLY_SCOPES),
+            "sub-oidc",
+            "oidc@example.com",
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend.clone()).await;
+    let (id, _) = login_via_flow(&service, "code-oidc").await.unwrap();
+    let repo = AccountRepo::new(env.pool.clone());
+
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::Unknown
+    );
+    // OIDC-only access token не попал в Resource::Gmail: запрос упирается в
+    // подтверждение permission ещё до refresh.
+    let err = service
+        .tokens()
+        .access_token(&id, GMAIL_RESOURCE)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::GmailScopeRequired)),
+        "{err:?}"
+    );
+    assert!(backend.refresh_calls().is_empty());
+
+    // Аккаунт и OAuth-секрет сохранены; повторный read-only consent чинит доступ.
+    let record = repo.get(&id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_status, OAuthStatus::Active);
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id, 1)).as_deref(),
+        Some("refresh-oidc-only")
+    );
+
+    let start = service.begin_gmail_consent(&id).await.unwrap();
+    let redirect = start.redirect_uri.clone();
+    let state = start.start.csrf_state.clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        let id = id.clone();
+        async move { service.finish_gmail_reauth(&id, start, cancel_rx).await }
+    });
+    send_callback(&redirect, &format!("code=code-consent&state={state}")).await;
+    let connected = task.await.unwrap().unwrap();
+    assert_eq!(connected.account_id, id);
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(repo.list().await.unwrap().len(), 1);
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-after-consent"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_second_google_account_does_not_change_first_permissions_or_secret() {
+    let env = TempEnv::new("oauth-second-keeps-first").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_with_scopes(
+            "access-a",
+            Some("refresh-a"),
+            Some(READONLY_SCOPES),
+            "sub-first",
+            "first@example.com",
+        ),
+        exchange_with_scopes(
+            "access-b",
+            Some("refresh-b"),
+            None,
+            "sub-second",
+            "second@example.com",
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+    let repo = AccountRepo::new(env.pool.clone());
+    let (id_a, _) = login_via_flow(&service, "code-a").await.unwrap();
+    // Первый аккаунт уже прошёл отдельное согласие gmail.modify.
+    repo.set_gmail_permission(&id_a, GmailPermission::ReadWrite)
+        .await
+        .unwrap();
+    let a_before = repo.get(&id_a).await.unwrap().unwrap();
+
+    let (id_b, _) = login_via_flow(&service, "code-b").await.unwrap();
+    assert_ne!(id_a, id_b);
+
+    let a_after = repo.get(&id_a).await.unwrap().unwrap();
+    assert_eq!(
+        repo.gmail_permission(&id_a).await.unwrap(),
+        GmailPermission::ReadWrite
+    );
+    assert_eq!(
+        repo.gmail_permission(&id_b).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(a_after.oauth_secret_version, a_before.oauth_secret_version);
+    assert_eq!(a_after.oauth_secret_ref, a_before.oauth_secret_ref);
+    assert_eq!(a_after.updated_at, a_before.updated_at);
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id_a, 1)).as_deref(),
+        Some("refresh-a")
+    );
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id_b, 1)).as_deref(),
+        Some("refresh-b")
+    );
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id_a, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-a"
+    );
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id_b, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-b"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn oauth_repeated_authorization_without_refresh_token_keeps_secret() {
+    let env = TempEnv::new("oauth-repeat-no-refresh").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let backend = Arc::new(FakeOAuthBackend::with_exchanges(vec![
+        exchange_with_scopes(
+            "access-v1",
+            Some("refresh-v1"),
+            Some(READONLY_SCOPES),
+            "sub-repeat",
+            "repeat@example.com",
+        ),
+        exchange_with_scopes(
+            "access-v2-no-refresh",
+            None,
+            Some(READONLY_SCOPES),
+            "sub-repeat",
+            "repeat@example.com",
+        ),
+        exchange_with_scopes(
+            "access-v3-oidc",
+            None,
+            Some(OIDC_SCOPES),
+            "sub-repeat",
+            "repeat@example.com",
+        ),
+    ]));
+    let service = flow_service(&env, secrets.clone(), backend).await;
+    let repo = AccountRepo::new(env.pool.clone());
+    let (id, _) = login_via_flow(&service, "code-v1").await.unwrap();
+
+    // Повторный OAuth без refresh_token: действующий секрет и версия сохранены,
+    // permission остаётся подтверждённым.
+    let (again, _) = login_via_flow(&service, "code-v2").await.unwrap();
+    assert_eq!(again, id);
+    let record = repo.get(&id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(1));
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id, 1)).as_deref(),
+        Some("refresh-v1")
+    );
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(
+        service
+            .tokens()
+            .access_token(&id, GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-v2-no-refresh"
+    );
+
+    // Повторный OAuth без Gmail scope снимает подтверждение, но не удаляет
+    // аккаунт и секрет.
+    let (again, _) = login_via_flow(&service, "code-v3").await.unwrap();
+    assert_eq!(again, id);
+    let record = repo.get(&id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(1));
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(&id, 1)).as_deref(),
+        Some("refresh-v1")
+    );
+    assert_eq!(
+        repo.gmail_permission(&id).await.unwrap(),
+        GmailPermission::Unknown
+    );
+    let err = service
+        .tokens()
+        .access_token(&id, GMAIL_RESOURCE)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::GmailScopeRequired)),
+        "{err:?}"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn refresh_with_explicit_readonly_keeps_confirmed_read_only_and_rotates_token() {
+    let env = TempEnv::new("oauth-refresh-readonly").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-refresh-ro";
+    repo.create(&oauth_record(id, "sub-ro", "ro@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    secrets.insert(&oauth_secret_ref(id, 1), "refresh-ro");
+    let mut refreshed = tokens(
+        "access-ro-new",
+        Some("refresh-ro-next"),
+        Some(rustmail_core::services::oauth::now_unix() + 3600),
+    );
+    refreshed.granted_scopes = Some(vec!["https://www.googleapis.com/auth/gmail.readonly".into()]);
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-ro".into(),
+        Ok(refreshed),
+    )]));
+    let manager = TokenManager::new(backend.clone(), secrets.clone(), repo.clone());
+
+    assert_eq!(
+        manager.access_token(id, GMAIL_RESOURCE).await.unwrap(),
+        "access-ro-new"
+    );
+    assert_eq!(
+        repo.gmail_permission(id).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(backend.refresh_calls(), vec!["refresh-ro".to_string()]);
+    let record = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(record.oauth_secret_version, Some(2));
+    assert_eq!(
+        secrets.peek(&oauth_secret_ref(id, 2)).as_deref(),
+        Some("refresh-ro-next")
+    );
+    assert_eq!(
+        manager.access_token(id, GMAIL_RESOURCE).await.unwrap(),
+        "access-ro-new"
+    );
+    assert_eq!(backend.refresh_calls().len(), 1);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn refresh_with_omitted_scope_preserves_confirmed_read_only() {
+    let env = TempEnv::new("oauth-refresh-none-scope").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-refresh-none";
+    repo.create(&oauth_record(id, "sub-none", "none@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    secrets.insert(&oauth_secret_ref(id, 1), "refresh-none");
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-none".into(),
+        Ok(tokens(
+            "access-none-scope",
+            None,
+            Some(rustmail_core::services::oauth::now_unix() + 3600),
+        )),
+    )]));
+    let manager = TokenManager::new(backend.clone(), secrets.clone(), repo.clone());
+
+    assert_eq!(
+        manager.access_token(id, GMAIL_RESOURCE).await.unwrap(),
+        "access-none-scope"
+    );
+    assert_eq!(
+        repo.gmail_permission(id).await.unwrap(),
+        GmailPermission::ReadOnly
+    );
+    assert_eq!(backend.refresh_calls(), vec!["refresh-none".to_string()]);
+    assert_eq!(
+        manager.access_token(id, GMAIL_RESOURCE).await.unwrap(),
+        "access-none-scope"
+    );
+    assert_eq!(backend.refresh_calls().len(), 1);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn refresh_with_oidc_only_scope_revokes_permission_and_never_caches_token() {
+    let env = TempEnv::new("oauth-refresh-oidc-only").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    let id = "acc-refresh-oidc";
+    repo.create(&oauth_record(id, "sub-oidc", "oidc@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission(id, GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    secrets.insert(&oauth_secret_ref(id, 1), "refresh-oidc");
+    let mut oidc_only = tokens(
+        "access-oidc-only",
+        Some("refresh-oidc-next"),
+        Some(rustmail_core::services::oauth::now_unix() + 3600),
+    );
+    oidc_only.granted_scopes = Some(OIDC_SCOPES.iter().map(|scope| scope.to_string()).collect());
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![(
+        "refresh-oidc".into(),
+        Ok(oidc_only),
+    )]));
+    let manager = TokenManager::new(backend.clone(), secrets.clone(), repo.clone());
+
+    let err = manager.access_token(id, GMAIL_RESOURCE).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::GmailScopeRequired)),
+        "{err:?}"
+    );
+    assert_eq!(
+        repo.gmail_permission(id).await.unwrap(),
+        GmailPermission::Unknown
+    );
+    // Повторный вызов не делает новый refresh и не отдаёт закэшированный токен.
+    let err = manager.access_token(id, GMAIL_RESOURCE).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::GmailScopeRequired)),
+        "{err:?}"
+    );
+    assert_eq!(backend.refresh_calls(), vec!["refresh-oidc".to_string()]);
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn access_token_uses_per_account_permission_and_cache() {
+    let env = TempEnv::new("oauth-per-account-cache").await;
+    let secrets = Arc::new(ControllableSecrets::new());
+    let repo = AccountRepo::new(env.pool.clone());
+    repo.create(&oauth_record("acc-ro", "sub-a", "a@example.com", 1))
+        .await
+        .unwrap();
+    repo.set_gmail_permission("acc-ro", GmailPermission::ReadOnly)
+        .await
+        .unwrap();
+    repo.create(&oauth_record("acc-unknown", "sub-b", "b@example.com", 1))
+        .await
+        .unwrap();
+    secrets.insert(&oauth_secret_ref("acc-ro", 1), "refresh-a");
+    secrets.insert(&oauth_secret_ref("acc-unknown", 1), "refresh-b");
+    let now = rustmail_core::services::oauth::now_unix();
+    let backend = Arc::new(FakeOAuthBackend::with_refresh(vec![
+        (
+            "refresh-a".into(),
+            Ok(tokens("access-a", None, Some(now + 3600))),
+        ),
+        (
+            "refresh-b".into(),
+            Ok({
+                let mut set = tokens("access-b", None, Some(now + 3600));
+                set.granted_scopes = Some(
+                    READONLY_SCOPES
+                        .iter()
+                        .map(|scope| scope.to_string())
+                        .collect(),
+                );
+                set
+            }),
+        ),
+    ]));
+    let manager = TokenManager::new(backend.clone(), secrets.clone(), repo.clone());
+
+    let err = manager
+        .access_token("acc-unknown", GMAIL_RESOURCE)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::OAuth(OAuthError::GmailScopeRequired)),
+        "{err:?}"
+    );
+    assert_eq!(
+        manager
+            .access_token("acc-ro", GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-a"
+    );
+    assert_eq!(
+        manager
+            .access_token("acc-ro", GMAIL_RESOURCE)
+            .await
+            .unwrap(),
+        "access-a"
+    );
+    assert_eq!(backend.refresh_calls(), vec!["refresh-a".to_string()]);
     env.cleanup().await;
 }

@@ -48,6 +48,13 @@ pub struct OutgoingInput {
     /// Цепочка References ответа; пусто для пересылки и обычного письма.
     #[serde(default)]
     pub references: Vec<String>,
+    /// Локальный id письма-источника ответа: для Gmail по нему определяется
+    /// `threadId`, чтобы ответ попал в существующую ветку.
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
+    /// Локальный id пересылаемого письма: для Gmail из него берутся вложения.
+    #[serde(default)]
+    pub forward_message_id: Option<i64>,
 }
 
 /// Итог сохранения копии в «Отправленные»: отдельная ветка, не влияющая
@@ -128,6 +135,87 @@ fn ms(start: Instant) -> u128 {
     start.elapsed().as_millis()
 }
 
+/// Полная backend-валидация содержимого письма (без проверки SMTP).
+pub fn validate_content(input: &OutgoingInput) -> CoreResult<OutboundMail> {
+    let from_email = input.from_email.trim().to_string();
+    if !valid_email(&from_email) {
+        return Err(CoreError::Invalid("некорректный адрес отправителя".into()));
+    }
+    if let Some(name) = &input.from_name {
+        if !valid_header_text(name) {
+            return Err(CoreError::Invalid("некорректное имя отправителя".into()));
+        }
+    }
+    if !valid_header_text(&input.subject) {
+        return Err(CoreError::Invalid("некорректная тема письма".into()));
+    }
+    let to = recipients(&input.to, "Кому")?;
+    let cc = recipients(&input.cc, "Копия")?;
+    let bcc = recipients(&input.bcc, "Скрытая копия")?;
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err(CoreError::Invalid("не указан ни один получатель".into()));
+    }
+    if input.text.is_none() && input.html.is_none() {
+        return Err(CoreError::Invalid("письмо без содержимого".into()));
+    }
+    let sanitize_started = Instant::now();
+    let html = input
+        .html
+        .as_deref()
+        .map(|raw| crate::adapters::mime::sanitize_html(raw, false));
+    let text = match (&input.text, &html) {
+        (Some(text), _) => Some(text.clone()),
+        (None, Some(html)) => Some(html2text::from_read(html.as_bytes(), 80).unwrap_or_default()),
+        (None, None) => None,
+    };
+    tracing::debug!(
+        target: "rustmail::perf",
+        sanitize_html_ms = ms(sanitize_started) as u64,
+        "очистка HTML и подготовка text/plain"
+    );
+    let html = match (input.html.is_some(), html) {
+        (true, Some(sanitized)) => Some(sanitized),
+        _ => None,
+    };
+    let in_reply_to = match &input.in_reply_to {
+        Some(raw) => Some(
+            crate::domain::draft::normalize_message_id(raw)
+                .ok_or_else(|| CoreError::Invalid("некорректный заголовок In-Reply-To".into()))?,
+        ),
+        None => None,
+    };
+    if input.references.len() > 100 {
+        return Err(CoreError::Invalid(
+            "некорректный заголовок References".into(),
+        ));
+    }
+    let mut references = Vec::with_capacity(input.references.len());
+    for raw in &input.references {
+        let id = crate::domain::draft::normalize_message_id(raw)
+            .ok_or_else(|| CoreError::Invalid("некорректный заголовок References".into()))?;
+        if !references
+            .iter()
+            .any(|x: &String| x.eq_ignore_ascii_case(&id))
+        {
+            references.push(id);
+        }
+    }
+    Ok(OutboundMail {
+        from_name: input.from_name.clone(),
+        from_email,
+        to,
+        cc,
+        bcc,
+        subject: input.subject.clone(),
+        text,
+        html,
+        attachments: input.attachments.clone(),
+        message_id: String::new(),
+        in_reply_to,
+        references,
+    })
+}
+
 impl MailSendService {
     /// SMTP-конфигурация и секрет аккаунта; всё отсутствующее — понятная ошибка.
     pub async fn smtp_setup(&self, account_id: &str) -> CoreResult<(SmtpConfig, SmtpCredentials)> {
@@ -136,6 +224,15 @@ impl MailSendService {
             .get(account_id)
             .await?
             .ok_or_else(|| CoreError::NotFound("аккаунт не найден".into()))?;
+        if matches!(
+            crate::services::sync_backend::backend_for(&record),
+            Ok(crate::services::sync_backend::SyncBackend::GmailRest)
+        ) {
+            return Err(CoreError::Unsupported(
+                "отправка из Gmail не поддерживается текущим разрешением только на чтение",
+            ));
+        }
+        record.require_password_auth()?;
         let host = record
             .smtp_host
             .as_deref()
@@ -183,85 +280,7 @@ impl MailSendService {
     pub async fn validate(&self, input: &OutgoingInput) -> CoreResult<OutboundMail> {
         // Существование аккаунта и наличие SMTP-настроек и секрета.
         let (_config, _credentials) = self.smtp_setup(&input.account_id).await?;
-        let from_email = input.from_email.trim().to_string();
-        if !valid_email(&from_email) {
-            return Err(CoreError::Invalid("некорректный адрес отправителя".into()));
-        }
-        if let Some(name) = &input.from_name {
-            if !valid_header_text(name) {
-                return Err(CoreError::Invalid("некорректное имя отправителя".into()));
-            }
-        }
-        if !valid_header_text(&input.subject) {
-            return Err(CoreError::Invalid("некорректная тема письма".into()));
-        }
-        let to = recipients(&input.to, "Кому")?;
-        let cc = recipients(&input.cc, "Копия")?;
-        let bcc = recipients(&input.bcc, "Скрытая копия")?;
-        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
-            return Err(CoreError::Invalid("не указан ни один получатель".into()));
-        }
-        if input.text.is_none() && input.html.is_none() {
-            return Err(CoreError::Invalid("письмо без содержимого".into()));
-        }
-        let sanitize_started = Instant::now();
-        let html = input
-            .html
-            .as_deref()
-            .map(|raw| crate::adapters::mime::sanitize_html(raw, false));
-        let text = match (&input.text, &html) {
-            (Some(text), _) => Some(text.clone()),
-            (None, Some(html)) => {
-                Some(html2text::from_read(html.as_bytes(), 80).unwrap_or_default())
-            }
-            (None, None) => None,
-        };
-        tracing::debug!(
-            target: "rustmail::perf",
-            sanitize_html_ms = ms(sanitize_started) as u64,
-            "очистка HTML и подготовка text/plain"
-        );
-        let html = match (input.html.is_some(), html) {
-            (true, Some(sanitized)) => Some(sanitized),
-            _ => None,
-        };
-        let in_reply_to =
-            match &input.in_reply_to {
-                Some(raw) => Some(crate::domain::draft::normalize_message_id(raw).ok_or_else(
-                    || CoreError::Invalid("некорректный заголовок In-Reply-To".into()),
-                )?),
-                None => None,
-            };
-        if input.references.len() > 100 {
-            return Err(CoreError::Invalid(
-                "некорректный заголовок References".into(),
-            ));
-        }
-        let mut references = Vec::with_capacity(input.references.len());
-        for raw in &input.references {
-            let id = crate::domain::draft::normalize_message_id(raw)
-                .ok_or_else(|| CoreError::Invalid("некорректный заголовок References".into()))?;
-            if !references
-                .iter()
-                .any(|x: &String| x.eq_ignore_ascii_case(&id))
-            {
-                references.push(id);
-            }
-        }
-        Ok(OutboundMail {
-            from_name: input.from_name.clone(),
-            from_email,
-            to,
-            cc,
-            bcc,
-            subject: input.subject.clone(),
-            text,
-            html,
-            attachments: input.attachments.clone(),
-            message_id: String::new(),
-            in_reply_to,
-            references,
-        })
+        validate_content(input)
     }
 
     /// Отправка. Результат SMTP и сохранение копии обрабатываются независимо.
@@ -383,7 +402,26 @@ impl MailSendService {
                 )
             }
         };
-        let password = match self.secrets.get(&record.secret_ref) {
+        if let Err(err) = record.require_password_auth() {
+            return (
+                SentCopy::Failed {
+                    reason: err.to_string(),
+                },
+                0,
+            );
+        }
+        let secret_ref = match record.password_secret_ref() {
+            Ok(secret_ref) => secret_ref,
+            Err(err) => {
+                return (
+                    SentCopy::Failed {
+                        reason: err.to_string(),
+                    },
+                    0,
+                )
+            }
+        };
+        let password = match self.secrets.get(secret_ref) {
             Ok(Some(p)) if !p.is_empty() => p,
             _ => {
                 return (
@@ -446,7 +484,7 @@ pub async fn refresh_after_send(
 }
 
 /// Message-ID для диагностики; не считается гарантией от дубликатов.
-fn new_message_id() -> String {
+pub(crate) fn new_message_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -11,7 +11,9 @@ use rustmail_core::adapters::sqlite::blocked::BlockedSenderRepo;
 use rustmail_core::adapters::sqlite::messages::{
     AttachmentRecord, MessageCursor, MessageFilter, MessageRecord, MessageSort,
 };
-use rustmail_core::adapters::sqlite::{AccountRepo, MailboxRepo, MessageRepo, NewAttachment};
+use rustmail_core::adapters::sqlite::{
+    AccountRepo, BlobRepo, MailboxRepo, MessageRepo, NewAttachment,
+};
 use rustmail_core::domain::message::{Address, Flags};
 use rustmail_core::services::images::{
     data_uri, load_remote_images as load_remote_images_core, MAX_IMAGES_PER_MESSAGE,
@@ -19,6 +21,7 @@ use rustmail_core::services::images::{
 use rustmail_core::services::sync::{
     AccountSyncSummary, BulkResult, RestoreResult, SyncService, SyncSummary,
 };
+use rustmail_core::services::sync_backend::{backend_for, SyncBackend};
 use rustmail_core::services::sync_coordinator::{SyncPermit, SyncSource};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -208,8 +211,10 @@ pub async fn sync_mailbox(
     state: State<'_, StorageState>,
 ) -> Result<SyncSummary, CommandError> {
     let guard = acquire_sync_lock(&state)?;
-    let service = sync_service(&state);
-    let result = service.sync_mailbox(&account_id, mailbox_id).await;
+    let result = state
+        .sync_router
+        .sync_mailbox(&account_id, mailbox_id)
+        .await;
     drop(guard);
     match result {
         Ok(summary) => {
@@ -241,11 +246,10 @@ pub async fn sync_account(
     state: State<'_, StorageState>,
 ) -> Result<AccountSyncSummary, CommandError> {
     let guard = acquire_sync_lock(&state)?;
-    let service = sync_service(&state);
-    let emitter = app.clone();
-    let result = service
-        .sync_account(&account_id, move |progress| {
-            if let Err(err) = emitter.emit("sync-progress", &progress) {
+    let result = state
+        .sync_router
+        .sync_account_with_progress(&account_id, move |progress| {
+            if let Err(err) = app.emit("sync-progress", &progress) {
                 tracing::warn!(error = %err, "не удалось отправить событие прогресса");
             }
         })
@@ -278,11 +282,45 @@ pub struct SeenResult {
 
 /// Ставит флаг `\Seen` на сервере и только после его успеха обновляет
 /// локальную копию. При ошибке сервера письмо остаётся непрочитанным.
+async fn message_backend(
+    state: &StorageState,
+    message_id: i64,
+) -> Result<SyncBackend, CommandError> {
+    let message = MessageRepo::new(state.pool.clone())
+        .get(message_id)
+        .await?
+        .ok_or_else(|| CommandError::new("not_found", "письмо не найдено"))?;
+    let account = AccountRepo::new(state.pool.clone())
+        .get(&message.account_id)
+        .await?
+        .ok_or_else(|| CommandError::new("not_found", "аккаунт не найден"))?;
+    Ok(backend_for(&account)?)
+}
+
+async fn mailbox_backend(
+    state: &StorageState,
+    mailbox_id: i64,
+) -> Result<SyncBackend, CommandError> {
+    let mailbox = MailboxRepo::new(state.pool.clone())
+        .get(mailbox_id)
+        .await?
+        .ok_or_else(|| CommandError::new("not_found", "папка не найдена"))?;
+    let account = AccountRepo::new(state.pool.clone())
+        .get(&mailbox.account_id)
+        .await?
+        .ok_or_else(|| CommandError::new("not_found", "аккаунт не найден"))?;
+    Ok(backend_for(&account)?)
+}
+
 #[tauri::command]
 pub async fn mark_message_seen(
     message_id: i64,
     state: State<'_, StorageState>,
 ) -> Result<SeenResult, CommandError> {
+    if message_backend(&state, message_id).await? == SyncBackend::GmailRest {
+        let is_unread = state.gmail.mark_read(message_id, true).await?;
+        return Ok(SeenResult { is_unread });
+    }
     let service = sync_service(&state);
     match service.mark_seen(message_id).await {
         Ok(changed) => {
@@ -294,6 +332,22 @@ pub async fn mark_message_seen(
             Err(err.into())
         }
     }
+}
+
+/// Отмечает письмо непрочитанным (Gmail REST; для IMAP не поддерживается).
+#[tauri::command]
+pub async fn mark_message_unread(
+    message_id: i64,
+    state: State<'_, StorageState>,
+) -> Result<SeenResult, CommandError> {
+    if message_backend(&state, message_id).await? != SyncBackend::GmailRest {
+        return Err(rustmail_core::error::CoreError::Unsupported(
+            "отметка непрочитанным поддерживается только для Gmail",
+        )
+        .into());
+    }
+    let is_unread = state.gmail.mark_read(message_id, false).await?;
+    Ok(SeenResult { is_unread })
 }
 
 #[tauri::command]
@@ -419,8 +473,10 @@ async fn refresh_parsed_if_stale(
     )
     .await?;
     let mut attachments = Vec::with_capacity(parsed.attachments.len());
+    let now = Utc::now().timestamp();
     for attachment in &parsed.attachments {
-        let blob = blobs.put(&attachment.data)?;
+        let pool = repo.pool();
+        let blob = BlobRepo::put_and_register(&pool, blobs, &attachment.data, now).await?;
         attachments.push(NewAttachment {
             part_path: attachment.part_path.clone(),
             filename: attachment.filename.clone(),
@@ -558,6 +614,9 @@ pub async fn mark_messages_seen(
     message_ids: Vec<i64>,
     state: State<'_, StorageState>,
 ) -> Result<BulkResult, CommandError> {
+    if mailbox_backend(&state, mailbox_id).await? == SyncBackend::GmailRest {
+        return Ok(state.gmail.bulk_mark_read(&message_ids, true).await?);
+    }
     let _guard = acquire_sync_lock(&state)?;
     tracing::info!(
         mailbox_id,
@@ -570,12 +629,34 @@ pub async fn mark_messages_seen(
         .map_err(Into::into)
 }
 
+/// Массово отмечает письма непрочитанными (только Gmail REST: метка `UNREAD`).
+#[tauri::command]
+pub async fn mark_messages_unread(
+    mailbox_id: i64,
+    message_ids: Vec<i64>,
+    state: State<'_, StorageState>,
+) -> Result<BulkResult, CommandError> {
+    if mailbox_backend(&state, mailbox_id).await? != SyncBackend::GmailRest {
+        return Err(rustmail_core::error::CoreError::Unsupported(
+            "отметка непрочитанными поддерживается только для Gmail",
+        )
+        .into());
+    }
+    Ok(state.gmail.bulk_mark_read(&message_ids, false).await?)
+}
+
 /// Отмечает прочитанными все непрочитанные письма папки.
 #[tauri::command]
 pub async fn mark_mailbox_seen(
     mailbox_id: i64,
     state: State<'_, StorageState>,
 ) -> Result<BulkResult, CommandError> {
+    if mailbox_backend(&state, mailbox_id).await? == SyncBackend::GmailRest {
+        let ids = MessageRepo::new(state.pool.clone())
+            .unread_ids_in_mailbox(mailbox_id)
+            .await?;
+        return Ok(state.gmail.bulk_mark_read(&ids, true).await?);
+    }
     let _guard = acquire_sync_lock(&state)?;
     tracing::info!(mailbox_id, "отметка всех писем папки прочитанными");
     sync_service(&state)
@@ -584,8 +665,8 @@ pub async fn mark_mailbox_seen(
         .map_err(Into::into)
 }
 
-/// Перемещает выбранные письма в архив или корзину на сервере и убирает их
-/// из исходной папки локально только после успешного ответа сервера.
+/// Перемещает выбранные письма в архив, спам или корзину на сервере и убирает
+/// их из исходной папки локально только после успешного ответа сервера.
 #[tauri::command]
 pub async fn move_messages(
     mailbox_id: i64,
@@ -593,6 +674,26 @@ pub async fn move_messages(
     target_role: String,
     state: State<'_, StorageState>,
 ) -> Result<BulkResult, CommandError> {
+    if mailbox_backend(&state, mailbox_id).await? == SyncBackend::GmailRest {
+        return match target_role.as_str() {
+            "archive" => Ok(state.gmail.bulk_archive(&message_ids).await?),
+            "spam" => Ok(state.gmail.bulk_spam(&message_ids).await?),
+            "trash" => Ok(state.gmail.bulk_trash(&message_ids).await?),
+            "inbox" => {
+                let restored = state.gmail.bulk_restore(&message_ids).await?;
+                Ok(BulkResult {
+                    requested: restored.requested,
+                    processed: restored.processed,
+                    failed: restored.failed,
+                    errors: restored.errors,
+                })
+            }
+            _ => Err(rustmail_core::error::CoreError::Invalid(format!(
+                "неизвестная целевая папка: {target_role}"
+            ))
+            .into()),
+        };
+    }
     let _guard = acquire_sync_lock(&state)?;
     tracing::info!(mailbox_id, count = message_ids.len(), target = %target_role, "массовое перемещение писем");
     sync_service(&state)
@@ -601,14 +702,17 @@ pub async fn move_messages(
         .map_err(Into::into)
 }
 
-/// Возвращает выбранные письма из корзины в исходные папки (IMAP MOVE,
-/// затем локальные метки); при неизвестном источнике — во «Входящие».
+/// Возвращает выбранные письма из Spam или Trash во «Входящие» без дубликата:
+/// для Gmail — `untrash`/`modify`, для IMAP — прежний MOVE по исходным папкам.
 #[tauri::command]
 pub async fn restore_from_trash(
     mailbox_id: i64,
     message_ids: Vec<i64>,
     state: State<'_, StorageState>,
 ) -> Result<RestoreResult, CommandError> {
+    if mailbox_backend(&state, mailbox_id).await? == SyncBackend::GmailRest {
+        return Ok(state.gmail.bulk_restore(&message_ids).await?);
+    }
     let _guard = acquire_sync_lock(&state)?;
     tracing::info!(
         mailbox_id,
@@ -629,6 +733,12 @@ pub async fn delete_forever(
     message_ids: Vec<i64>,
     state: State<'_, StorageState>,
 ) -> Result<BulkResult, CommandError> {
+    if mailbox_backend(&state, mailbox_id).await? == SyncBackend::GmailRest {
+        return Err(rustmail_core::error::CoreError::Unsupported(
+            "безвозвратное удаление Gmail-писем не поддерживается (нужно полное разрешение Gmail)",
+        )
+        .into());
+    }
     let _guard = acquire_sync_lock(&state)?;
     tracing::info!(
         mailbox_id,

@@ -1,5 +1,6 @@
 mod common;
 
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 
 use common::*;
@@ -10,6 +11,136 @@ use rustmail_core::adapters::sqlite::{
 use rustmail_core::domain::draft::{BodyFormat, Draft, DraftContent};
 use rustmail_core::domain::message::Address;
 use rustmail_core::CoreError;
+
+#[tokio::test]
+async fn старая_база_мигрирует_без_потери_неоднозначных_писем() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustmail-legacy-imap-migration-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = rustmail_core::db::open_pool(&dir.join("rustmail.db"))
+        .await
+        .unwrap();
+    let migrator = &rustmail_core::db::MIGRATOR;
+    let imap_location_migration = migrator
+        .migrations
+        .iter()
+        .position(|migration| migration.version == 16)
+        .expect("миграция IMAP locations должна существовать");
+    let previous = sqlx::migrate::Migrator {
+        migrations: Cow::Owned(migrator.migrations[..imap_location_migration].to_vec()),
+        ignore_missing: migrator.ignore_missing,
+        locking: migrator.locking,
+        no_tx: migrator.no_tx,
+        table_name: migrator.table_name.clone(),
+        create_schemas: migrator.create_schemas.clone(),
+    };
+    previous.run(&pool).await.unwrap();
+    let (account, inbox) = seed_account_mailbox(&pool, "acc-legacy").await;
+    sqlx::query("INSERT INTO drafts (id, account_id, message_id, subject, body, created_at, updated_at) VALUES ('legacy-draft', ?, '<legacy-draft@rustmail.local>', 'draft', 'local body', 1, 1)")
+        .bind(&account.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO draft_attachments (draft_id, blob_sha256, file_name, mime_type, size, created_at) VALUES ('legacy-draft', ?, 'file.bin', 'application/octet-stream', 3, 1)")
+        .bind("a".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other = MailboxRepo::new(pool.clone())
+        .create(&sample_mailbox(&account.id, "Other"))
+        .await
+        .unwrap();
+    let repo = MessageRepo::new(pool.clone());
+    let certain = repo
+        .create(&new_message(&account.id, "Known", "Sender", 10))
+        .await
+        .unwrap();
+    repo.add_label(certain.id, inbox.id).await.unwrap();
+    let ambiguous = repo
+        .create(&new_message(&account.id, "Ambiguous", "Sender", 11))
+        .await
+        .unwrap();
+    repo.add_label(ambiguous.id, inbox.id).await.unwrap();
+    repo.add_label(ambiguous.id, other.id).await.unwrap();
+    assert!(repo.imap_location(certain.id).await.is_err());
+    rustmail_core::db::migrate(&pool).await.unwrap();
+    rustmail_core::db::migrate(&pool).await.unwrap();
+    let migrated_draft = pool.get("legacy-draft").await.unwrap().unwrap();
+    assert_eq!(
+        migrated_draft.send_state,
+        rustmail_core::domain::draft::DraftSendState::Active
+    );
+    assert_eq!(migrated_draft.body, "local body");
+    assert_eq!(migrated_draft.content_revision, 0);
+    assert!(migrated_draft.copy_operation_id.is_none());
+    assert!(!migrated_draft.recovery_required);
+    assert_eq!(
+        pool.list_attachments("legacy-draft").await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        repo.imap_location(certain.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .mailbox_id,
+        inbox.id
+    );
+    assert!(repo.imap_location(ambiguous.id).await.unwrap().is_none());
+    assert_eq!(
+        repo.labels_for_message(ambiguous.id).await.unwrap().len(),
+        2
+    );
+    assert!(repo.get(certain.id).await.unwrap().is_some());
+    assert!(repo.get(ambiguous.id).await.unwrap().is_some());
+    let collision = repo
+        .create_imap_with_blob(
+            &new_message(&account.id, "Other", "Sender", 10),
+            None,
+            other.id,
+        )
+        .await
+        .unwrap();
+    assert_ne!(collision.id, certain.id);
+    assert!(repo
+        .create_imap_with_blob(
+            &new_message(&account.id, "Again", "Sender", 10),
+            None,
+            other.id
+        )
+        .await
+        .is_err());
+    pool.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn подготовленные_imap_блобы_не_помечаются_сиротами() {
+    let env = TempEnv::new("imap-stage-blobs").await;
+    let (_, mailbox) = seed_account_mailbox(&env.pool, "acc-stage-blobs").await;
+    let blobs = BlobRepo::new(env.pool.clone());
+    let sha = "a".repeat(64);
+    blobs.upsert(&sha, 10, 100).await.unwrap();
+    sqlx::query("INSERT INTO imap_sync_stage(run_id, mailbox_id, uid, payload) VALUES ('run', ?1, 1, x'00')")
+        .bind(mailbox.id).execute(&env.pool).await.unwrap();
+    sqlx::query("INSERT INTO imap_stage_blobs(run_id, mailbox_id, sha256) VALUES ('run', ?1, ?2)")
+        .bind(mailbox.id)
+        .bind(&sha)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(blobs.mark_orphans(200).await.unwrap(), 0);
+    assert!(blobs.list_orphans_due(300).await.unwrap().is_empty());
+    sqlx::query("DELETE FROM imap_stage_blobs WHERE run_id = 'run'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(blobs.mark_orphans(201).await.unwrap(), 1);
+    env.cleanup().await;
+}
 
 #[tokio::test]
 async fn account_crud_and_sync_state() {
@@ -301,22 +432,30 @@ async fn message_crud_labels_bodies_attachments() {
 #[tokio::test]
 async fn remote_ids_are_unique_per_account_and_protocol() {
     let env = TempEnv::new("unique").await;
-    seed_account_mailbox(&env.pool, "acc-a").await;
-    seed_account_mailbox(&env.pool, "acc-b").await;
+    let (_, mailbox_a) = seed_account_mailbox(&env.pool, "acc-a").await;
+    let (_, mailbox_b) = seed_account_mailbox(&env.pool, "acc-b").await;
     let messages = MessageRepo::new(env.pool.clone());
 
     let mut imap = new_message("acc-a", "A", "Alice", 7);
     imap.remote_uid = Some(7);
     imap.uid_validity = Some(1);
-    messages.create(&imap).await.unwrap();
+    messages
+        .create_imap_with_blob(&imap, None, mailbox_a.id)
+        .await
+        .unwrap();
 
     // Тот же UID в другом аккаунте допустим.
     let mut other_account = imap.clone();
     other_account.account_id = "acc-b".into();
-    messages.create(&other_account).await.unwrap();
+    messages
+        .create_imap_with_blob(&other_account, None, mailbox_b.id)
+        .await
+        .unwrap();
 
-    // Тот же UID в том же аккаунте и с той же UIDVALIDITY — дубликат.
-    let duplicate = messages.create(&imap).await;
+    // В одной папке того же аккаунта UID и UIDVALIDITY должны быть уникальны.
+    let duplicate = messages
+        .create_imap_with_blob(&imap, None, mailbox_a.id)
+        .await;
     assert!(matches!(duplicate, Err(CoreError::Integrity(_))));
 
     // Другой протокол (Gmail remote_id) хранится отдельно.
@@ -389,12 +528,15 @@ async fn message_with_unknown_blob_is_rejected_by_foreign_key() {
 #[tokio::test]
 async fn duplicate_message_insert_does_not_leave_search_row() {
     let env = TempEnv::new("rollback").await;
-    seed_account_mailbox(&env.pool, "acc-1").await;
+    let (_, mailbox) = seed_account_mailbox(&env.pool, "acc-1").await;
     let messages = MessageRepo::new(env.pool.clone());
     let msg = new_message("acc-1", "Уникальное слово", "Alice", 5);
-    messages.create(&msg).await.unwrap();
+    messages
+        .create_imap_with_blob(&msg, None, mailbox.id)
+        .await
+        .unwrap();
     assert!(matches!(
-        messages.create(&msg).await,
+        messages.create_imap_with_blob(&msg, None, mailbox.id).await,
         Err(CoreError::Integrity(_))
     ));
 
@@ -437,6 +579,17 @@ fn sample_draft(id: &str, account_id: &str, updated_at: i64) -> Draft {
         remote_key: None,
         last_sync_at: None,
         sync_error: None,
+        send_state: rustmail_core::domain::draft::DraftSendState::Active,
+        content_revision: 0,
+        copy_operation_id: None,
+        copy_fingerprint: None,
+        pending_operation_id: None,
+        pending_fingerprint: None,
+        append_phase: "none".into(),
+        recovery_required: false,
+        recovery_checked: false,
+        delete_confirmed: false,
+        delete_attempting: false,
         created_at: 1_700_000_000,
         updated_at,
     }
@@ -733,11 +886,11 @@ async fn newsletter_sender_filter_matches_display_name_and_case() {
     seed_account_mailbox(&env.pool, "acc-1").await;
     let messages = MessageRepo::new(env.pool.clone());
 
-    let mut first = new_message("acc-1", "Акция 1", "Winline", 1);
-    first.from_addr = "winline <news@winline.ru>".into();
+    let mut first = new_message("acc-1", "Акция 1", "Blocked Sender", 1);
+    first.from_addr = "blocked <blocked-sender@example.com>".into();
     let created = messages.create(&first).await.unwrap();
-    let mut second = new_message("acc-1", "Акция 2", "Winline", 2);
-    second.from_addr = "\"Winline, Inc.\" <News@Winline.RU>".into();
+    let mut second = new_message("acc-1", "Акция 2", "Blocked Sender", 2);
+    second.from_addr = "\"Blocked Sender, Inc.\" <blocked-sender@example.com>".into();
     messages.create(&second).await.unwrap();
     let mut other = new_message("acc-1", "Другое", "Other", 3);
     other.from_addr = "other@example.com".into();
@@ -746,13 +899,13 @@ async fn newsletter_sender_filter_matches_display_name_and_case() {
     // Чистый адрес находит письма с display name в from_addr, без учёта регистра.
     assert_eq!(
         messages
-            .count_by_newsletter("acc-1", None, Some("news@winline.ru"))
+            .count_by_newsletter("acc-1", None, Some("blocked-sender@example.com"))
             .await
             .unwrap(),
         2
     );
     let found = messages
-        .list_by_newsletter("acc-1", None, Some("news@winline.ru"), 50)
+        .list_by_newsletter("acc-1", None, Some("blocked-sender@example.com"), 50)
         .await
         .unwrap();
     assert_eq!(found.len(), 2);
@@ -761,12 +914,15 @@ async fn newsletter_sender_filter_matches_display_name_and_case() {
     // Блокировка по нормализованному адресу срабатывает, по сырой строке — нет.
     let blocked = BlockedSenderRepo::new(env.pool.clone());
     assert!(blocked
-        .block("acc-1", "winline <news@winline.ru>", 1)
+        .block("acc-1", "blocked <blocked-sender@example.com>", 1)
         .await
         .is_err());
-    blocked.block("acc-1", "news@winline.ru", 1).await.unwrap();
+    blocked
+        .block("acc-1", "blocked-sender@example.com", 1)
+        .await
+        .unwrap();
     assert!(blocked
-        .is_blocked("acc-1", "news@winline.ru")
+        .is_blocked("acc-1", "blocked-sender@example.com")
         .await
         .unwrap());
 
@@ -850,4 +1006,51 @@ async fn settings_reopen_keeps_values() {
         pool.close().await;
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn settings_delete_removes_only_requested_key() {
+    let env = TempEnv::new("settings-delete").await;
+    let repo = SettingsRepo::new(env.pool.clone());
+    repo.set_many(&[("oauth.google.client_id", "abc.apps.googleusercontent.com")])
+        .await
+        .unwrap();
+    repo.set_many(&[("privacy.auto_load_images", "true")])
+        .await
+        .unwrap();
+
+    assert!(repo.delete("oauth.google.client_id").await.unwrap());
+    assert_eq!(repo.get("oauth.google.client_id").await.unwrap(), None);
+    assert_eq!(
+        repo.get("privacy.auto_load_images")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("true")
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn settings_delete_missing_key_reports_false() {
+    let env = TempEnv::new("settings-delete-missing").await;
+    let repo = SettingsRepo::new(env.pool.clone());
+    assert!(!repo.delete("oauth.google.client_id").await.unwrap());
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn settings_delete_surfaces_storage_error() {
+    let env = TempEnv::new("settings-delete-error").await;
+    let repo = SettingsRepo::new(env.pool.clone());
+    repo.set_many(&[("oauth.google.client_id", "abc.apps.googleusercontent.com")])
+        .await
+        .unwrap();
+    env.pool.close().await;
+    let err = repo.delete("oauth.google.client_id").await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Database(_) | CoreError::Storage(_)),
+        "unexpected: {err:?}"
+    );
+    env.cleanup().await;
 }
