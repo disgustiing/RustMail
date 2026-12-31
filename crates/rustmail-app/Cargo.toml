@@ -1,6 +1,6 @@
 [package]
 name = "rustmail-app"
-description = "RustMail — desktop-клиент. Tauri-оболочка над rustmail-core."
+description = "Sizar — desktop-клиент. Tauri-оболочка над rustmail-core."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

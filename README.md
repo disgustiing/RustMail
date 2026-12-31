@@ -1,6 +1,6 @@
-# RustMail — Experimental Desktop Email Client for Windows
+# Sizar — Experimental Desktop Email Client for Windows
 
-**Experimental / Early Access.** RustMail is a local Windows email client built with Rust, Tokio, Tauri 2, Svelte 5, SQLx and SQLite. IMAP/SMTP is the primary connection method; Google OAuth with Gmail REST API is an additional **Beta** integration. RustMail is not a backup: retain important mail on the provider's server and keep independent backups.
+**Experimental / Early Access.** Sizar (formerly RustMail) is a local Windows email client built with Rust, Tokio, Tauri 2, Svelte 5, SQLx and SQLite. IMAP/SMTP is the primary connection method; Google OAuth with Gmail REST API is an additional **Beta** integration. Sizar is not a backup: retain important mail on the provider's server and keep independent backups.
 
 [Русская версия](README_RU.md)
 
@@ -26,7 +26,7 @@ For Gmail over IMAP/SMTP, Google [app passwords](https://support.google.com/acco
 
 ## Google OAuth Beta: three options
 
-1. **Shared developer OAuth (current testing).** Contact **@xmasscream** on Telegram. Send **only the Google account address for testing**. The developer adds it to the project's OAuth **Test users**; then connect via **Add Google** in a RustMail build configured with those credentials. **Never send passwords, Client Secrets or OAuth tokens.** This is not an unrestricted public sign-in service.
+1. **Shared developer OAuth (current testing).** Contact **@xmasscream** on Telegram. Send **only the Google account address for testing**. The developer adds it to the project's OAuth **Test users**; then connect via **Add Google** in a Sizar build configured with those credentials. **Never send passwords, Client Secrets or OAuth tokens.** This is not an unrestricted public sign-in service.
 2. **Bring your own OAuth credentials.** Build the application yourself with your own Google Cloud configuration. Steps are below.
 3. **Future public OAuth.** The developer will need to move the appropriate External app to Production, complete applicable Google verification for Gmail scopes and meet Gmail-data requirements. Connection without manual Test-user enrollment under an approved configuration is **not available yet**.
 
@@ -42,7 +42,7 @@ To build with your own Google OAuth configuration:
 6. Add your test Google account to **Test users** while the External app is in Testing.
 7. Obtain the Client ID and Client Secret for that Desktop client.
 8. Set `RUSTMAIL_GOOGLE_CLIENT_ID` and `RUSTMAIL_GOOGLE_CLIENT_SECRET` in the *build environment*. Do not put their values in Git or CI logs.
-9. Build RustMail with `npm run tauri build`. The code uses `option_env!`; changing these values requires recompilation.
+9. Build Sizar with `npm run tauri build`. The code uses `option_env!`; changing these values requires recompilation.
 
 Under Google's [External Testing rules](https://support.google.com/cloud/answer/15549945), up to 100 test users may be listed. For Gmail scopes, test-user authorization expires after seven days; an offline refresh token issued in Testing expires too. Access-token lifetime is separate. Remaining on the Test users list does not renew consent: users may need to authorize again. The developer does **not** need to rotate the Client ID/Secret or rebuild just because seven days passed. Google's newer **Personal** audience has different rules but is limited to the project creator, so it is not this shared testing path.
 
@@ -66,7 +66,7 @@ npm run tauri dev
 npm run tauri build
 ```
 
-The NSIS installer is created at `target/release/bundle/nsis/RustMail_0.1.0_x64-setup.exe`; the application executable is in `target/release/`. CI builds without Google OAuth credentials and must not be presented as a configured Google release. Install with NSIS; local app data must never be committed to Git.
+The NSIS installer is created at `target/release/bundle/nsis/Sizar_0.1.0_x64-setup.exe`; the application executable is in `target/release/`. CI builds without Google OAuth credentials and must not be presented as a configured Google release. Install with NSIS; local app data must never be committed to Git.
 
 ## Development checks
 

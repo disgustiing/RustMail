@@ -1099,8 +1099,8 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
 >
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">R</span>
-      <span class="brand-name">RustMail</span>
+      <img class="brand-mark" src="/sizar-icon.png" alt="" aria-hidden="true" />
+      <span class="brand-name">Sizar</span>
         {#if smtpTestProfile || draftRecoveryProfile}
           <span class="smtp-test-badge" role="status">{draftRecoveryProfile ? "DRAFT RECOVERY TEST PROFILE" : "SMTP TEST PROFILE"}</span>
       {/if}
@@ -1782,15 +1782,11 @@ import { buildReplyDraft, type ComposeDraft, type ReplyMode } from "./lib/compos
   }
 
   .brand-mark {
-    display: grid;
-    place-items: center;
+    display: block;
     width: 24px;
     height: 24px;
     border-radius: 6px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 700;
-    font-size: 13px;
+    object-fit: cover;
   }
 
   .brand-name {
